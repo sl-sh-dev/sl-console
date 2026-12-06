@@ -1,9 +1,8 @@
 //! Cursor movement.
 
 use crate::console::*;
-use numtoa::NumToA;
 use std::fmt;
-use std::io::{self, Error, ErrorKind, Write};
+use std::io::{self, Error, Write};
 use std::ops;
 use std::time::{Duration, Instant};
 
@@ -65,15 +64,7 @@ pub struct Goto(pub u16, pub u16);
 
 impl From<Goto> for String {
     fn from(this: Goto) -> String {
-        let (mut x, mut y) = ([0u8; 20], [0u8; 20]);
-        [
-            "\x1B[",
-            this.1.numtoa_str(10, &mut x),
-            ";",
-            this.0.numtoa_str(10, &mut y),
-            "H",
-        ]
-        .concat()
+        format!("\x1B[{};{}H", this.1, this.0)
     }
 }
 
@@ -96,8 +87,7 @@ pub struct Left(pub u16);
 
 impl From<Left> for String {
     fn from(this: Left) -> String {
-        let mut buf = [0u8; 20];
-        ["\x1B[", this.0.numtoa_str(10, &mut buf), "D"].concat()
+        format!("\x1B[{}D", this.0)
     }
 }
 
@@ -113,8 +103,7 @@ pub struct Right(pub u16);
 
 impl From<Right> for String {
     fn from(this: Right) -> String {
-        let mut buf = [0u8; 20];
-        ["\x1B[", this.0.numtoa_str(10, &mut buf), "C"].concat()
+        format!("\x1B[{}C", this.0)
     }
 }
 
@@ -130,8 +119,7 @@ pub struct Up(pub u16);
 
 impl From<Up> for String {
     fn from(this: Up) -> String {
-        let mut buf = [0u8; 20];
-        ["\x1B[", this.0.numtoa_str(10, &mut buf), "A"].concat()
+        format!("\x1B[{}A", this.0)
     }
 }
 
@@ -147,8 +135,7 @@ pub struct Down(pub u16);
 
 impl From<Down> for String {
     fn from(this: Down) -> String {
-        let mut buf = [0u8; 20];
-        ["\x1B[", this.0.numtoa_str(10, &mut buf), "B"].concat()
+        format!("\x1B[{}B", this.0)
     }
 }
 
@@ -158,9 +145,9 @@ impl fmt::Display for Down {
     }
 }
 
-/// Move the cursor to (x, y).
+/// Move the cursor to (x, y) (one-based) on the console.
 ///
-/// This a convience wrapper.
+/// This a convenience wrapper that writes [`Goto`] to [`conout_r`] and flushes.
 pub fn goto(x: u16, y: u16) -> io::Result<()> {
     let mut conout = conout_r()?.lock();
     write!(conout, "{}", Goto(x, y))?;
@@ -168,7 +155,12 @@ pub fn goto(x: u16, y: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// Return the current cursor position.
+/// Return the current cursor position as (x, y), one-based.
+///
+/// This writes a cursor position request to the console and reads the
+/// terminal's reply, so it needs raw mode to work reliably (otherwise the
+/// reply is line buffered and echoed).  Input that arrives before the reply
+/// (keys typed ahead) will be discarded.  Times out after 100ms.
 pub fn cursor_pos() -> io::Result<(u16, u16)> {
     let delimiter = b'R';
 
@@ -187,7 +179,8 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
     let timeout = Duration::from_millis(CONTROL_SEQUENCE_TIMEOUT);
     let now = Instant::now();
     while buf[0] != delimiter && now.elapsed() < timeout {
-        match conin.read_timeout(&mut buf, Some(timeout - now.elapsed())) {
+        // saturating_sub, elapsed may have passed timeout since the loop check.
+        match conin.read_timeout(&mut buf, Some(timeout.saturating_sub(now.elapsed()))) {
             Ok(1) => {
                 read_chars.push(buf[0]);
             }
@@ -198,7 +191,11 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
                 ));
             }
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(err) => return Err(err),
         }
     }
@@ -206,26 +203,22 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
     if read_chars.pop().unwrap_or(b'\0') == delimiter && !read_chars.is_empty() {
         // The answer will look like `ESC [ Cy ; Cx R`.
         // The pop in the if removes and verifies the delimiter
-        if let Ok(read_str) = String::from_utf8(read_chars) {
-            if let Some(beg) = read_str.rfind('[') {
-                let coords: String = read_str.chars().skip(beg + 1).collect();
-                let mut nums = coords.split(';');
-                if let (Some(cy), Some(cx)) = (nums.next(), nums.next()) {
-                    if let (Ok(cy), Ok(cx)) = (cy.parse::<u16>(), cx.parse::<u16>()) {
-                        return Ok((cx, cy));
-                    }
-                }
+        if let Ok(read_str) = String::from_utf8(read_chars)
+            && let Some(beg) = read_str.rfind('[')
+        {
+            let coords: String = read_str.chars().skip(beg + 1).collect();
+            let mut nums = coords.split(';');
+            if let (Some(cy), Some(cx)) = (nums.next(), nums.next())
+                && let (Ok(cy), Ok(cx)) = (cy.parse::<u16>(), cx.parse::<u16>())
+            {
+                return Ok((cx, cy));
             }
         }
-        return Err(Error::new(
-            ErrorKind::Other,
+        return Err(Error::other(
             "Failed to parse coords from chars read from console.",
         ));
     }
-    Err(Error::new(
-        ErrorKind::Other,
-        "Cursor position detection timed out.",
-    ))
+    Err(Error::other("Cursor position detection timed out."))
 }
 
 /// Hide the cursor for the lifetime of this struct.
@@ -237,6 +230,11 @@ pub struct HideCursor<W: ConsoleWrite> {
 
 impl<W: ConsoleWrite> HideCursor<W> {
     /// Create a hide cursor wrapper struct for the provided output and hides the cursor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the escape sequence to hide the cursor can not be written.
+    #[allow(clippy::should_implement_trait)]
     pub fn from(mut output: W) -> Self {
         write!(output, "{}", Hide).expect("hide the cursor");
         HideCursor { output }
@@ -245,7 +243,9 @@ impl<W: ConsoleWrite> HideCursor<W> {
 
 impl<W: ConsoleWrite> Drop for HideCursor<W> {
     fn drop(&mut self) {
-        write!(self, "{}", Show).expect("show the cursor");
+        // Do not panic in drop (could abort if already unwinding).
+        let _ = write!(self, "{}", Show);
+        let _ = self.flush();
     }
 }
 

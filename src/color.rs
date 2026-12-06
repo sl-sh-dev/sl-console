@@ -1,4 +1,4 @@
-//! Color managemement.
+//! Color management.
 //!
 //! # Example
 //!
@@ -10,7 +10,6 @@
 //!     println!("{}Back again", color::Fg(color::Reset));
 //! ```
 
-use numtoa::NumToA;
 use std::fmt;
 use std::fmt::Debug;
 
@@ -73,7 +72,7 @@ derive_color!("High-intensity light magenta.", LightMagenta, "13");
 derive_color!("High-intensity light cyan.", LightCyan, "14");
 derive_color!("High-intensity light white.", LightWhite, "15");
 
-impl<'a> Color for &'a dyn Color {
+impl Color for &dyn Color {
     #[inline]
     fn write_fg(&self, f: &mut fmt::Formatter) -> fmt::Result {
         (*self).write_fg(f)
@@ -130,28 +129,24 @@ impl AnsiValue {
 impl AnsiValue {
     /// Returns the ANSI sequence as a string.
     pub fn fg_string(self) -> String {
-        let mut x = [0u8; 20];
-        let x = self.0.numtoa_str(10, &mut x);
-        [csi!("38;5;"), x, "m"].concat()
+        format!(csi!("38;5;{}m"), self.0)
     }
 
     /// Returns the ANSI sequence as a string.
     pub fn bg_string(self) -> String {
-        let mut x = [0u8; 20];
-        let x = self.0.numtoa_str(10, &mut x);
-        [csi!("48;5;"), x, "m"].concat()
+        format!(csi!("48;5;{}m"), self.0)
     }
 }
 
 impl Color for AnsiValue {
     #[inline]
     fn write_fg(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.fg_string())
+        write!(f, csi!("38;5;{}m"), self.0)
     }
 
     #[inline]
     fn write_bg(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.bg_string())
+        write!(f, csi!("48;5;{}m"), self.0)
     }
 }
 
@@ -162,38 +157,24 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 impl Rgb {
     /// Returns the ANSI sequence as a string.
     pub fn fg_string(self) -> String {
-        let (mut x, mut y, mut z) = ([0u8; 20], [0u8; 20], [0u8; 20]);
-        let (x, y, z) = (
-            self.0.numtoa_str(10, &mut x),
-            self.1.numtoa_str(10, &mut y),
-            self.2.numtoa_str(10, &mut z),
-        );
-
-        [csi!("38;2;"), x, ";", y, ";", z, "m"].concat()
+        format!(csi!("38;2;{};{};{}m"), self.0, self.1, self.2)
     }
 
     /// Returns the ANSI sequence as a string.
     pub fn bg_string(self) -> String {
-        let (mut x, mut y, mut z) = ([0u8; 20], [0u8; 20], [0u8; 20]);
-        let (x, y, z) = (
-            self.0.numtoa_str(10, &mut x),
-            self.1.numtoa_str(10, &mut y),
-            self.2.numtoa_str(10, &mut z),
-        );
-
-        [csi!("48;2;"), x, ";", y, ";", z, "m"].concat()
+        format!(csi!("48;2;{};{};{}m"), self.0, self.1, self.2)
     }
 }
 
 impl Color for Rgb {
     #[inline]
     fn write_fg(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.fg_string())
+        write!(f, csi!("38;2;{};{};{}m"), self.0, self.1, self.2)
     }
 
     #[inline]
     fn write_bg(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.bg_string())
+        write!(f, csi!("48;2;{};{};{}m"), self.0, self.1, self.2)
     }
 }
 

@@ -9,6 +9,8 @@ use std::io::{self, Read, Write};
 fn read_line() -> io::Result<Option<String>> {
     let mut buf = Vec::with_capacity(30);
 
+    // Reading byte by byte is the point here (a BufReader would wait for more).
+    #[allow(clippy::unbuffered_bytes)]
     for c in conin().bytes() {
         match c {
             Err(e) => return Err(e),

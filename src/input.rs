@@ -1,6 +1,6 @@
-//! User input
+//! User input: reading events and keys from the console and mouse support.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::ops;
 use std::time::Duration;
 
@@ -46,16 +46,48 @@ impl<R: ConsoleRead> Iterator for Events<R> {
     }
 }
 
+/// How long to wait for the rest of a multi-byte sequence (escape sequence or
+/// UTF-8 char) once its first byte has been read.  Without this a lone Esc or
+/// Alt-O (for instance) could block until the next key press and be merged
+/// with it.
+pub(crate) const SEQUENCE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Iterator over the remaining bytes of a sequence, each with a short timeout.
+///
+/// Ends (or returns an error) if no byte arrives within [`SEQUENCE_TIMEOUT`].
+struct SequenceBytes<'a, R: ?Sized> {
+    source: &'a mut R,
+}
+
+impl<R: ConsoleRead + ?Sized> Iterator for SequenceBytes<'_, R> {
+    type Item = io::Result<u8>;
+
+    fn next(&mut self) -> Option<io::Result<u8>> {
+        let mut buf = [0_u8; 1];
+        loop {
+            return match self.source.read_timeout(&mut buf, Some(SEQUENCE_TIMEOUT)) {
+                Ok(0) => None,
+                Ok(_) => Some(Ok(buf[0])),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => Some(Err(e)),
+            };
+        }
+    }
+}
+
 /// Get the next input event and the bytes that define it.
-pub(crate) fn event_and_raw(
-    source: &mut dyn Read,
+///
+/// If timeout is None this blocks until input is available, otherwise it
+/// returns a WouldBlock error if no input arrives before timeout.  leftover
+/// holds a byte that was read but not used by the previous event.
+pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
+    source: &mut R,
+    timeout: Option<Duration>,
     leftover: &mut Option<u8>,
-) -> Option<Result<(Event, Vec<u8>), io::Error>> {
-    if let Some(c) = leftover {
+) -> Option<io::Result<(Event, Vec<u8>)>> {
+    if let Some(ch) = leftover.take() {
         // we have a leftover byte, use it
-        let ch = *c;
-        *leftover = None;
-        return Some(parse_event(ch, &mut source.bytes()));
+        return Some(parse_event(ch, &mut SequenceBytes { source }));
     }
 
     // Here we read two bytes at a time. We need to distinguish between single ESC key presses,
@@ -63,16 +95,16 @@ pub(crate) fn event_and_raw(
     // an escape sequence, we will read multiple bytes (the first byte being ESC) but if this
     // is a single ESC keypress, we will only read a single byte.
     let mut buf = [0u8; 2];
-    let res = match source.read(&mut buf) {
+    let res = match source.read_timeout(&mut buf, timeout) {
         Ok(0) => return None,
         Ok(1) => match buf[0] {
             b'\x1B' => Ok((Event::Key(Key::new(KeyCode::Esc)), vec![b'\x1B'])),
-            c => parse_event(c, &mut source.bytes()),
+            c => parse_event(c, &mut SequenceBytes { source }),
         },
         Ok(2) => {
             let option_iter = &mut Some(buf[1]).into_iter();
             let result = {
-                let mut iter = option_iter.map(Ok).chain(source.bytes());
+                let mut iter = option_iter.map(Ok).chain(SequenceBytes { source });
                 parse_event(buf[0], &mut iter)
             };
             // If the option_iter wasn't consumed, keep the byte for later.
@@ -96,9 +128,10 @@ where
             buf.push(byte);
         }
     });
-    event::parse_event(item, &mut iter)
-        .or_else(|_| Ok(Event::Unsupported(buf.clone())))
-        .map(|e| (e, buf))
+    // event::parse_event only fails if iter does, it reports bad input as
+    // Event::Unsupported.
+    let event = event::parse_event(item, &mut iter);
+    event.map(|e| (e, buf))
 }
 
 /// Extension to `ConsoleRead` trait.
@@ -214,6 +247,12 @@ pub struct MouseTerminal<W: ConsoleWrite> {
 }
 
 impl<W: ConsoleWrite> From<W> for MouseTerminal<W> {
+    /// Enable mouse support on from and wrap it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the escape sequence to enable mouse support can not be
+    /// written.
     fn from(mut from: W) -> MouseTerminal<W> {
         from.write_all(ENTER_MOUSE_SEQUENCE.as_bytes()).unwrap();
 
@@ -223,7 +262,9 @@ impl<W: ConsoleWrite> From<W> for MouseTerminal<W> {
 
 impl<W: ConsoleWrite> Drop for MouseTerminal<W> {
     fn drop(&mut self) {
-        self.term.write_all(EXIT_MOUSE_SEQUENCE.as_bytes()).unwrap();
+        // Do not panic in drop (could abort if already unwinding).
+        let _ = self.term.write_all(EXIT_MOUSE_SEQUENCE.as_bytes());
+        let _ = self.term.flush();
     }
 }
 
@@ -267,18 +308,18 @@ mod test {
     use event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
     use std::cell::RefCell;
 
-    thread_local!(static LEFTOVER: RefCell<Option<u8>> = RefCell::new(None));
+    thread_local!(static LEFTOVER: RefCell<Option<u8>> = const { RefCell::new(None) });
 
     impl ConsoleRead for &[u8] {
         fn get_event_and_raw(
             &mut self,
-            _timeout: Option<Duration>,
+            timeout: Option<Duration>,
         ) -> Option<io::Result<(Event, Vec<u8>)>> {
-            LEFTOVER.with(|leftover| event_and_raw(self, &mut leftover.borrow_mut()))
+            LEFTOVER.with(|leftover| event_and_raw(self, timeout, &mut leftover.borrow_mut()))
         }
 
         fn poll(&mut self, _timeout: Option<Duration>) -> bool {
-            self.len() > 0
+            !self.is_empty()
         }
 
         fn read_timeout(
@@ -286,7 +327,7 @@ mod test {
             buf: &mut [u8],
             _timeout: Option<Duration>,
         ) -> io::Result<usize> {
-            self.read(buf)
+            io::Read::read(self, buf)
         }
     }
 
@@ -308,7 +349,7 @@ mod test {
     #[test]
     fn test_events() {
         let mut i = b"\x1B[\x00bc\x7F\x1B[D\
-                    \x1B[M\x00\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb"
+                    \x1B[M\x60\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb"
             .events();
 
         assert_eq!(
@@ -361,13 +402,13 @@ mod test {
     #[test]
     fn test_events_and_raw() {
         let input = b"\x1B[\x00bc\x7F\x1B[D\
-                    \x1B[M\x00\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb";
+                    \x1B[M\x60\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb";
         let mut output = Vec::<u8>::new();
         {
             let mut i = input
                 .events_and_raw()
                 .map(|res| res.unwrap())
-                .inspect(|&(_, ref raw)| {
+                .inspect(|(_, raw)| {
                     output.extend(raw);
                 })
                 .map(|(event, _)| event);
@@ -398,7 +439,7 @@ mod test {
             assert!(i.next().is_none());
         }
 
-        assert_eq!(input.iter().map(|b| *b).collect::<Vec<u8>>(), output)
+        assert_eq!(input.to_vec(), output)
     }
 
     #[test]
@@ -427,6 +468,27 @@ mod test {
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::End));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::End));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::PageDown));
+        assert!(st.next().is_none());
+    }
+
+    #[test]
+    fn test_esc_after_char() {
+        // The Esc ends up as the leftover byte from the two byte read, it
+        // must still be an Esc (it used to be lost or merged with the next
+        // key).
+        let mut st = b"x\x1B".keys();
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('x')));
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
+        assert!(st.next().is_none());
+    }
+
+    #[test]
+    fn test_utf8_chars() {
+        let mut st = "é€😀a".as_bytes().keys();
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('é')));
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('€')));
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('😀')));
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('a')));
         assert!(st.next().is_none());
     }
 

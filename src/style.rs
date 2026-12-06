@@ -10,8 +10,13 @@ derive_csi_sequence!("Underlined text.", Underline, "4m");
 derive_csi_sequence!("Blinking text (not widely supported).", Blink, "5m");
 derive_csi_sequence!("Inverted colors (negative mode).", Invert, "7m");
 derive_csi_sequence!("Crossed out text (not widely supported).", CrossedOut, "9m");
-derive_csi_sequence!("Undo bold text.", NoBold, "21m");
-derive_csi_sequence!("Undo fainted text (not widely supported).", NoFaint, "22m");
+// Note: SGR 21 is double underline (ECMA-48), 22 is normal intensity.
+derive_csi_sequence!("Undo bold text (also undoes faint).", NoBold, "22m");
+derive_csi_sequence!(
+    "Undo fainted text (also undoes bold, not widely supported).",
+    NoFaint,
+    "22m"
+);
 derive_csi_sequence!("Undo italic text.", NoItalic, "23m");
 derive_csi_sequence!("Undo underlined text.", NoUnderline, "24m");
 derive_csi_sequence!("Undo blinking text (not widely supported).", NoBlink, "25m");

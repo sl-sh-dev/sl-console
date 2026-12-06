@@ -5,17 +5,18 @@
 //!
 //! # Example
 //!
-//! ```rust
-//! use sl_console::conout;
+//! ```rust,no_run
+//! use sl_console::{con_init, conout};
 //! use sl_console::screen::AlternateScreen;
-//! use std::io::{Write, stdout};
+//! use std::io::Write;
 //!
-//!     {
-//!         let mut screen = AlternateScreen::from(conout());
-//!         write!(screen, "Writing to alternate screen!").unwrap();
-//!         screen.flush().unwrap();
-//!     }
-//!     println!("Writing to main screen.");
+//! con_init().unwrap();
+//! {
+//!     let mut screen = AlternateScreen::from(conout());
+//!     write!(screen, "Writing to alternate screen!").unwrap();
+//!     screen.flush().unwrap();
+//! }
+//! println!("Writing to main screen.");
 //! ```
 
 use std::fmt;
@@ -55,6 +56,11 @@ pub struct AlternateScreen<W: ConsoleWrite> {
 impl<W: ConsoleWrite> AlternateScreen<W> {
     /// Create an alternate screen wrapper struct for the provided output and switch the terminal
     /// to the alternate screen.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the escape sequence to switch screens can not be written.
+    #[allow(clippy::should_implement_trait)]
     pub fn from(mut output: W) -> Self {
         write!(output, "{}", ToAlternateScreen).expect("switch to alternate screen");
         AlternateScreen { output }
@@ -63,7 +69,9 @@ impl<W: ConsoleWrite> AlternateScreen<W> {
 
 impl<W: ConsoleWrite> Drop for AlternateScreen<W> {
     fn drop(&mut self) {
-        write!(self, "{}", ToMainScreen).expect("switch to main screen");
+        // Do not panic in drop (could abort if already unwinding).
+        let _ = write!(self, "{}", ToMainScreen);
+        let _ = self.flush();
     }
 }
 

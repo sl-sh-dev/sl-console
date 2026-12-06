@@ -15,9 +15,10 @@
 //! use sl_console::*;
 //! use std::io::Write;
 //!
-//!     let mut conout = conout().into_raw_mode().unwrap();
+//! con_init().unwrap();
+//! let mut conout = conout().into_raw_mode().unwrap();
 //!
-//!     write!(conout, "Hey there.").unwrap();
+//! write!(conout, "Hey there.").unwrap();
 //! ```
 
 use std::io::{self, Write};
@@ -101,6 +102,8 @@ mod windows_impl {
 
 /// Types which can be converted into "raw mode".
 ///
+/// Implemented for everything that implements [`ConsoleWrite`].
+///
 /// # Why is this type defined on writers and not readers?
 ///
 /// TTYs has their state controlled by the writer, not the reader. You use the writer to clear the
@@ -120,11 +123,13 @@ pub trait RawModeExt: ConsoleWrite + Sized {
     /// WouldBlock.
     fn raw_mode_on(&mut self) -> io::Result<()>;
 
-    /// Switch to raw mode.
+    /// Switch to raw mode and return a guard that restores the previous mode
+    /// when dropped.
     ///
-    /// Raw mode means that stdin won't be printed (it will instead have to be written manually by
+    /// Raw mode means that input won't be echoed (it will instead have to be written manually by
     /// the program). Furthermore, the input isn't canonicalised or buffered (that is, you can
-    /// read from stdin one byte of a time). The output is neither modified in any way.
+    /// read the input one byte of a time). The output is not post-processed either, so use
+    /// `\r\n` for a new line.
     fn into_raw_mode(self) -> io::Result<RawTerminal<Self>>;
 }
 

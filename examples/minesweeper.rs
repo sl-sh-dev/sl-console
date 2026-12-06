@@ -83,35 +83,35 @@ const BG_REVEALED: Bg<Rgb> = Bg(Rgb(128, 128, 128));
 const FG_REVEALED: Fg<Rgb> = Fg(Rgb(0, 0, 0));
 const BG_CONCEALED: Bg<Rgb> = Bg(Rgb(0, 0, 0));
 /// The string printed for flagged cells.
-const FLAGGED: &'static str = "X";
+const FLAGGED: &str = "X";
 /// The string printed for mines in the game over revealing.
-const MINE: &'static str = "*";
+const MINE: &str = "*";
 /// The string printed for concealed cells.
-const CONCEALED: &'static str = " "; //▒";
+const CONCEALED: &str = " "; //▒";
 
 /// The game over screen.
-const GAME_OVER: &'static str = "╔═════════════════╗\n\r\
+const GAME_OVER: &str = "╔═════════════════╗\n\r\
                                  ║───┬Game over────║\n\r\
                                  ║ r ┆ replay      ║\n\r\
                                  ║ q ┆ quit        ║\n\r\
                                  ╚═══╧═════════════╝";
 
 /// The upper and lower boundary char.
-const HORZ_BOUNDARY: &'static str = "─";
+const HORZ_BOUNDARY: &str = "─";
 /// The left and right boundary char.
-const VERT_BOUNDARY: &'static str = "│";
+const VERT_BOUNDARY: &str = "│";
 
 /// The top-left corner
-const TOP_LEFT_CORNER: &'static str = "┌";
+const TOP_LEFT_CORNER: &str = "┌";
 /// The top-right corner
-const TOP_RIGHT_CORNER: &'static str = "┐";
+const TOP_RIGHT_CORNER: &str = "┐";
 /// The bottom-left corner
-const BOTTOM_LEFT_CORNER: &'static str = "└";
+const BOTTOM_LEFT_CORNER: &str = "└";
 /// The bottom-right corner
-const BOTTOM_RIGHT_CORNER: &'static str = "┘";
+const BOTTOM_RIGHT_CORNER: &str = "┘";
 
 /// The help page.
-const HELP: &'static str = r#"
+const HELP: &str = r#"
 minesweeper ~ a simple minesweeper implementation.
 
 rules:
@@ -239,17 +239,15 @@ fn init(difficulty: u8, w: u16, h: u16, rand_seed: u64) {
 impl<R: ConsoleRead, W: Write> Drop for Game<R, W> {
     fn drop(&mut self) {
         // When done, restore the defaults to avoid messing with the terminal.
-        if write!(
+        let _ = write!(
             self.conout,
             "{}{}{}",
             clear::All,
             style::Reset,
             cursor::Goto(1, 1)
-        )
-        .is_err()
-        {}
+        );
         // Done with raw mode.
-        if conout().raw_mode_off().is_err() {};
+        let _ = conout().raw_mode_off();
         // Done with mouse.
         if conout().mouse_off().is_err() {};
     }
@@ -268,7 +266,7 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
     /// Read cell, randomizing it if it is unobserved.
     fn read_cell(&mut self, c: usize) {
         if !self.grid[c].observed {
-            self.grid[c].mine = self.rand.read_u8() % self.difficulty == 0;
+            self.grid[c].mine = self.rand.read_u8().is_multiple_of(self.difficulty);
             self.grid[c].observed = true;
         }
     }
@@ -377,13 +375,13 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
                             }
                         }
                     }
-                    MouseEvent::Press(MouseButton::Right, a, b) => {
-                        if a > 1 && a < (self.width + 2) && b > 1 && b < (self.height + 2) {
-                            self.x = a - 2;
-                            self.y = b - 2;
-                            cursor::goto(self.x + 2, self.y + 2).unwrap();
-                            self.toggle_flag(self.x, self.y);
-                        }
+                    MouseEvent::Press(MouseButton::Right, a, b)
+                        if a > 1 && a < (self.width + 2) && b > 1 && b < (self.height + 2) =>
+                    {
+                        self.x = a - 2;
+                        self.y = b - 2;
+                        cursor::goto(self.x + 2, self.y + 2).unwrap();
+                        self.toggle_flag(self.x, self.y);
                     }
                     _ => {}
                 },
@@ -428,33 +426,37 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
         write!(self.conout, "{}", cursor::Goto(1, 1)).unwrap();
 
         // Write the upper part of the frame.
-        self.conout.write(TOP_LEFT_CORNER.as_bytes()).unwrap();
+        self.conout.write_all(TOP_LEFT_CORNER.as_bytes()).unwrap();
         for _ in 0..self.width {
-            self.conout.write(HORZ_BOUNDARY.as_bytes()).unwrap();
+            self.conout.write_all(HORZ_BOUNDARY.as_bytes()).unwrap();
         }
-        self.conout.write(TOP_RIGHT_CORNER.as_bytes()).unwrap();
-        self.conout.write(b"\n\r").unwrap();
+        self.conout.write_all(TOP_RIGHT_CORNER.as_bytes()).unwrap();
+        self.conout.write_all(b"\n\r").unwrap();
 
         // Conceal all the cells.
         for _ in 0..self.height {
             // The left part of the frame
-            self.conout.write(VERT_BOUNDARY.as_bytes()).unwrap();
+            self.conout.write_all(VERT_BOUNDARY.as_bytes()).unwrap();
 
             for _ in 0..self.width {
                 write!(self.conout, "{}{}{}", BG_CONCEALED, CONCEALED, Bg(Reset)).unwrap();
             }
 
             // The right part of the frame.
-            self.conout.write(VERT_BOUNDARY.as_bytes()).unwrap();
-            self.conout.write(b"\n\r").unwrap();
+            self.conout.write_all(VERT_BOUNDARY.as_bytes()).unwrap();
+            self.conout.write_all(b"\n\r").unwrap();
         }
 
         // Write the lower part of the frame.
-        self.conout.write(BOTTOM_LEFT_CORNER.as_bytes()).unwrap();
+        self.conout
+            .write_all(BOTTOM_LEFT_CORNER.as_bytes())
+            .unwrap();
         for _ in 0..self.width {
-            self.conout.write(HORZ_BOUNDARY.as_bytes()).unwrap();
+            self.conout.write_all(HORZ_BOUNDARY.as_bytes()).unwrap();
         }
-        self.conout.write(BOTTOM_RIGHT_CORNER.as_bytes()).unwrap();
+        self.conout
+            .write_all(BOTTOM_RIGHT_CORNER.as_bytes())
+            .unwrap();
 
         write!(self.conout, "{}", cursor::Goto(self.x + 2, self.y + 2)).unwrap();
         self.conout.flush().unwrap();
@@ -547,7 +549,7 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
     fn print_points(&mut self) {
         write!(self.conout, "{}", cursor::Goto(3, self.height + 2)).unwrap();
         self.conout
-            .write(self.points.to_string().as_bytes())
+            .write_all(self.points.to_string().as_bytes())
             .unwrap();
     }
 
@@ -589,7 +591,7 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
     /// Game over!
     fn game_over(&mut self, won: bool) -> bool {
         let termsize = sl_console::terminal_size().ok();
-        let termheight = termsize.map(|(_, h)| h).or_else(|| Some(6)).unwrap();
+        let termheight = termsize.map(|(_, h)| h).unwrap_or(6).max(7);
         //Goto bottom left corner
         if won {
             write!(self.conout, "{}YOU WON!", cursor::Goto(1, termheight - 6)).unwrap();
@@ -602,26 +604,23 @@ impl<R: ConsoleRead, W: Write> Game<R, W> {
             .unwrap();
         }
         write!(self.conout, "{}", cursor::Goto(1, termheight - 5)).unwrap();
-        self.conout.write(GAME_OVER.as_bytes()).unwrap();
+        self.conout.write_all(GAME_OVER.as_bytes()).unwrap();
         self.conout.flush().unwrap();
 
         loop {
             // Repeatedly read a single key.
             let key = self.conin.get_key();
-            match key {
-                Some(Ok(key)) => {
-                    match key.code {
-                        KeyCode::Char('r') => {
-                            // Replay!
-                            write!(self.conout, "{}", clear::All).unwrap();
-                            self.reset();
-                            return true;
-                        }
-                        KeyCode::Char('q') => return false,
-                        _ => {}
+            if let Some(Ok(key)) = key {
+                match key.code {
+                    KeyCode::Char('r') => {
+                        // Replay!
+                        write!(self.conout, "{}", clear::All).unwrap();
+                        self.reset();
+                        return true;
                     }
+                    KeyCode::Char('q') => return false,
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -728,39 +727,34 @@ fn main() {
 
     // Get a default random seed.
     let mut seed = std::time::SystemTime::now()
-        .elapsed()
+        .duration_since(std::time::UNIX_EPOCH)
         .expect("Unable to get system time for random seed!")
         .as_secs();
 
-    loop {
-        // Read the arguments.
-        // Does not use a for loop because each argument may have second parameter.
-
-        let arg = if let Some(x) = args.next() {
-            x
-        } else {
-            break;
-        };
-
+    // Read the arguments.
+    // Does not use a for loop because each argument may have second parameter.
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-r" | "--height" => {
                 if height.is_none() {
                     height = Some(
                         args.next()
                             .unwrap_or_else(|| {
-                                stderr.write(b"no height given.\n").unwrap();
+                                stderr.write_all(b"no height given.\n").unwrap();
                                 stderr.flush().unwrap();
                                 process::exit(1);
                             })
                             .parse()
                             .unwrap_or_else(|_| {
-                                stderr.write(b"invalid integer given.\n").unwrap();
+                                stderr.write_all(b"invalid integer given.\n").unwrap();
                                 stderr.flush().unwrap();
                                 process::exit(1);
                             }),
                     );
                 } else {
-                    stderr.write(b"you may only input one height.\n").unwrap();
+                    stderr
+                        .write_all(b"you may only input one height.\n")
+                        .unwrap();
                     stderr.flush().unwrap();
                     process::exit(1);
                 }
@@ -770,26 +764,28 @@ fn main() {
                     width = Some(
                         args.next()
                             .unwrap_or_else(|| {
-                                stderr.write(b"no width given.\n").unwrap();
+                                stderr.write_all(b"no width given.\n").unwrap();
                                 stderr.flush().unwrap();
                                 process::exit(1);
                             })
                             .parse()
                             .unwrap_or_else(|_| {
-                                stderr.write(b"invalid integer given.\n").unwrap();
+                                stderr.write_all(b"invalid integer given.\n").unwrap();
                                 stderr.flush().unwrap();
                                 process::exit(1);
                             }),
                     );
                 } else {
-                    stderr.write(b"you may only input one width.\n").unwrap();
+                    stderr
+                        .write_all(b"you may only input one width.\n")
+                        .unwrap();
                     stderr.flush().unwrap();
                     process::exit(1);
                 }
             }
             "-h" | "--help" => {
                 // Print the help page.
-                conout().write(HELP.as_bytes()).unwrap();
+                conout().write_all(HELP.as_bytes()).unwrap();
                 conout().flush().unwrap();
                 process::exit(0);
             }
@@ -797,13 +793,15 @@ fn main() {
                 seed = args
                     .next()
                     .unwrap_or_else(|| {
-                        stderr.write(b"no seed given.\n").unwrap();
+                        stderr.write_all(b"no seed given.\n").unwrap();
                         stderr.flush().unwrap();
                         process::exit(1);
                     })
                     .parse()
                     .unwrap_or_else(|_| {
-                        stderr.write(b"invalid integer for seed given.\n").unwrap();
+                        stderr
+                            .write_all(b"invalid integer for seed given.\n")
+                            .unwrap();
                         stderr.flush().unwrap();
                         process::exit(1);
                     });
@@ -813,7 +811,7 @@ fn main() {
             "-i" => diff = 6,
             "-b" => diff = 10,
             _ => {
-                stderr.write(b"Unknown argument.\n").unwrap();
+                stderr.write_all(b"Unknown argument.\n").unwrap();
                 stderr.flush().unwrap();
                 process::exit(1);
             }

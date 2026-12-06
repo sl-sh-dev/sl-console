@@ -1,6 +1,6 @@
 [package]
 name = "sl-console"
-version = "0.10.1"
+version = "0.11.0"
 authors = [
     "ticki <Ticki@users.noreply.github.com>",
     "gycos <alexandre.bury@gmail.com>",
@@ -8,26 +8,30 @@ authors = [
     "Steven Stanfield <stanfield@scarecrowtech.com>",
     "Price Clark <uofantarctica.edu@gmail.com>"
 ]
-description = "A bindless library for manipulating terminals."
+description = "A bindless library for manipulating terminals (a termion fork with Windows support and a thread safe console)."
 repository = "https://github.com/sl-sh-dev/sl-console"
+readme = "README.md"
 license = "MIT"
-keywords = ["tty", "color", "terminal", "password", "tui"]
-exclude = ["target", "CHANGELOG.md", "image.png", "Cargo.lock"]
-edition = "2018"
+keywords = ["tty", "color", "terminal", "console", "tui"]
+categories = ["command-line-interface"]
+exclude = ["target", "image.png", "Cargo.lock", ".github", "CLAUDE.md"]
+edition = "2024"
+rust-version = "1.97"
 
 [dependencies]
-numtoa = "0.2"
-lazy_static = "1.4.0"
-parking_lot = "0.11"
-scopeguard = "1.1.0"
-log = "0.4.14"
+# ReentrantMutex: std's ReentrantLock is still unstable.
+parking_lot = "0.13"
+# Only used to report unparsable input sequences at debug level.
+log = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[dev-dependencies]
-simple_logger = "1.11.0"
-
 [target.'cfg(windows)'.dependencies]
-winapi = { version =  "0.3.9", features = ["winbase", "consoleapi", "processenv"] }
-crossbeam-channel = "0.5"
+windows-sys = { version = "0.101", features = [
+    "Win32_System_Console",
+] }
+
+[dev-dependencies]
+# Only for the debug_events example.
+simple_logger = "5"

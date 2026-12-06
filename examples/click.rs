@@ -19,24 +19,18 @@ fn main() {
 
     let conin = conin();
     for c in conin.events() {
-        //loop {
-        //let c = console.get_event();
         let evt = c.unwrap();
         match evt {
-            Event::Key(key) => match key.code {
-                KeyCode::Char('q') => break,
-                _ => (),
-            },
-            Event::Mouse(me) => match me {
-                MouseEvent::Press(_, x, y) => {
-                    write!(console, "{}x", sl_console::cursor::Goto(x, y)).unwrap();
-                    //print!("{}x", sl_console::cursor::Goto(x, y));
+            Event::Key(key) => {
+                if let KeyCode::Char('q') = key.code {
+                    break;
                 }
-                _ => (),
-            },
+            }
+            Event::Mouse(MouseEvent::Press(_, x, y)) => {
+                write!(console, "{}x", sl_console::cursor::Goto(x, y)).unwrap();
+            }
             _ => {}
         }
-        //stdout().flush().unwrap();
         console.flush().unwrap();
     }
 }

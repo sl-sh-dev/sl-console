@@ -1,90 +1,84 @@
 //! Support async reading of the tty/console.
 
-use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::iter::once;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::ptr::null_mut;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::*;
-use winapi::ctypes::c_void;
-use winapi::um::consoleapi::{GetConsoleMode, SetConsoleMode};
-use winapi::um::fileapi::CreateFile2;
-use winapi::um::wincon::{
+use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
 };
 
-use crate::sys::attr::{handle_result, result};
+use crate::sys::attr::result;
 
 const RAW_MODE_IN_MASK: u32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
 
+/// How long to wait for more input after an escape byte.
+const ESCAPE_WAIT: Duration = Duration::from_millis(3);
+
+fn open_console(name: &str) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(name)
+}
+
+fn get_console_mode(handle: RawHandle) -> io::Result<u32> {
+    let mut console_mode = 0;
+    // SAFETY: handle is an open console handle, console_mode is valid.
+    result(unsafe { GetConsoleMode(handle, &mut console_mode) })?;
+    Ok(console_mode)
+}
+
+fn set_console_mode(handle: RawHandle, mode: u32) -> io::Result<()> {
+    // SAFETY: handle is an open console handle.
+    result(unsafe { SetConsoleMode(handle, mode) })
+}
+
 /// Open and return the read side of a console.
 pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
-    let console_in_name: Vec<u16> = OsStr::new("CONIN$").encode_wide().chain(once(0)).collect();
-    let handle = handle_result(unsafe {
-        CreateFile2(
-            console_in_name.as_ptr(),
-            winapi::um::winnt::GENERIC_READ | winapi::um::winnt::GENERIC_WRITE,
-            winapi::um::winnt::FILE_SHARE_WRITE,
-            winapi::um::fileapi::OPEN_EXISTING,
-            null_mut(),
-        )
-    })?;
+    let tty = open_console("CONIN$")?;
+    let handle = tty.as_raw_handle();
+    let normal_mode = get_console_mode(handle)? | ENABLE_VIRTUAL_TERMINAL_INPUT;
+    set_console_mode(handle, normal_mode)?;
 
-    let mut console_mode = 0;
-    result(unsafe { GetConsoleMode(handle as *mut c_void, &mut console_mode) })?;
-    //console_mode &= !RAW_MODE_MASK;
-    console_mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
-    let normal_mode = console_mode;
-    result(unsafe { SetConsoleMode(handle as *mut c_void, console_mode) })?;
-    let tty = unsafe { File::from_raw_handle(handle as *mut std::ffi::c_void) };
-
-    let (send, recv) = unbounded();
+    // The reader thread owns the file (so the handle stays open as long as it
+    // runs, which is for the life of the program).
+    let (send, recv) = channel();
     thread::spawn(move || {
-        for i in tty.bytes() {
-            if send.send(i).is_err() {
+        let mut tty = tty;
+        let mut buf = [0_u8; 1024];
+        loop {
+            let res = match tty.read(&mut buf) {
+                // EOF, dropping send will disconnect the channel.
+                Ok(0) => return,
+                Ok(n) => buf[..n].iter().try_for_each(|b| send.send(Ok(*b))),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Report the error and keep reading (errors such as an
+                // aborted read on Ctrl-C can be transient).
+                Err(e) => send.send(Err(e)),
+            };
+            if res.is_err() {
+                // Receiver is gone.
                 return;
             }
         }
     });
-    let handle = handle as usize;
     Ok(SysConsoleIn {
         recv,
+        peeked: None,
         normal_mode,
-        handle,
+        handle: handle as usize,
     })
 }
 
 /// Open and return the write side of a console.
 pub fn open_syscon_out() -> io::Result<SysConsoleOut> {
-    //let tty = OpenOptions::new().write(true).read(true).open("CONOUT$")?;
-    let console_in_name: Vec<u16> = OsStr::new("CONOUT$").encode_wide().chain(once(0)).collect();
-    let handle = handle_result(unsafe {
-        CreateFile2(
-            console_in_name.as_ptr(),
-            winapi::um::winnt::GENERIC_READ | winapi::um::winnt::GENERIC_WRITE,
-            winapi::um::winnt::FILE_SHARE_READ,
-            winapi::um::fileapi::OPEN_EXISTING,
-            null_mut(),
-        )
-    })?;
+    let tty = open_console("CONOUT$")?;
+    let normal_mode = get_console_mode(tty.as_raw_handle())? | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    set_console_mode(tty.as_raw_handle(), normal_mode)?;
 
-    let mut console_mode = 0;
-    result(unsafe { GetConsoleMode(handle as *mut c_void, &mut console_mode) })?;
-    console_mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-    result(unsafe { SetConsoleMode(handle as *mut c_void, console_mode) })?;
-    let tty = unsafe { File::from_raw_handle(handle as *mut std::ffi::c_void) };
-
-    Ok(SysConsoleOut {
-        tty,
-        normal_mode: console_mode,
-    })
+    Ok(SysConsoleOut { tty, normal_mode })
 }
 
 /// Represents system specific part of a tty/console output.
@@ -96,84 +90,80 @@ pub struct SysConsoleOut {
 
 /// An asynchronous reader.
 ///
-/// This acts as any other stream, with the exception that reading from it won't block. Instead,
-/// the buffer will only be partially updated based on how much the internal buffer holds.
+/// A thread reads the console and sends the bytes over a channel so reads can
+/// be non-blocking and polled.
 pub struct SysConsoleIn {
     /// The underlying receiver.
     recv: Receiver<io::Result<u8>>,
+    /// A value received by a poll that has not been read yet.
+    peeked: Option<io::Result<u8>>,
     /// The "normal" console attribs for in.
     normal_mode: u32,
-    /// Handle to CONIN$
+    /// Handle to CONIN$ (owned by the reader thread).
     handle: usize,
 }
 
 impl SysConsoleOut {
     /// Switch to original mode
     pub fn suspend_raw_mode(&self, conin: &SysConsoleIn) -> io::Result<()> {
-        let handle = self.tty.as_raw_handle() as *mut c_void;
-        result(unsafe { SetConsoleMode(handle, self.normal_mode) })?;
-        let handle = conin.handle as *mut c_void;
-        result(unsafe { SetConsoleMode(handle, conin.normal_mode) })?;
+        set_console_mode(self.tty.as_raw_handle(), self.normal_mode)?;
+        set_console_mode(conin.as_raw_handle(), conin.normal_mode)?;
         Ok(())
     }
 
     /// Switch to raw mode
     pub fn activate_raw_mode(&mut self, conin: &SysConsoleIn) -> io::Result<()> {
-        //let handle = self.tty.as_raw_handle() as *mut c_void;
-        //result(unsafe { SetConsoleMode(handle, self.normal_mode) })?;
-        let handle = conin.handle as *mut c_void;
         let raw_mode = conin.normal_mode & !RAW_MODE_IN_MASK;
-        result(unsafe { SetConsoleMode(handle, raw_mode) })?;
+        set_console_mode(conin.as_raw_handle(), raw_mode)?;
         Ok(())
     }
 }
 
 impl SysConsoleIn {
-    /// Return when more data is avialable.
+    /// Return when more data is available.
     ///
     /// Calls to a get_* function should return a value now.
-    /// Assume this can be interupted.
     pub fn poll(&mut self) {
-        let mut sel = Select::new();
-        sel.recv(&self.recv);
-        sel.ready();
+        if self.peeked.is_none() {
+            // If disconnected just return, the read will report it.
+            if let Ok(val) = self.recv.recv() {
+                self.peeked = Some(val);
+            }
+        }
     }
 
-    /// Return more data is ready or the timeout is reached.
+    /// Return when more data is ready or the timeout is reached.
     ///
-    /// Assume this can be interupted.
     /// Returns true if the more data was ready, false if timed out.
     pub fn poll_timeout(&mut self, timeout: Duration) -> bool {
-        let mut sel = Select::new();
-        sel.recv(&self.recv);
-        sel.ready_timeout(timeout).is_ok()
+        if self.peeked.is_some() {
+            return true;
+        }
+        match self.recv.recv_timeout(timeout) {
+            Ok(val) => {
+                self.peeked = Some(val);
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            // Let the following read report EOF.
+            Err(RecvTimeoutError::Disconnected) => true,
+        }
     }
 
-    /// Read from the byte stream.
-    ///
-    /// This version blocks, the read from the Read trait does not.
-    pub(crate) fn read_block(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut total = 0;
-
-        if buf.is_empty() {
-            return Ok(0);
+    /// Get the next value without blocking.
+    fn try_next(&mut self) -> Result<io::Result<u8>, TryRecvError> {
+        match self.peeked.take() {
+            Some(val) => Ok(val),
+            None => self.recv.try_recv(),
         }
-        let mut last_byte;
-        match self.recv.recv() {
-            Ok(Ok(b)) => {
-                last_byte = b;
-                buf[total] = b;
-                total += 1;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(err) => return Err(io::Error::new(io::ErrorKind::Other, err)),
-        }
-        loop {
-            if total >= buf.len() {
-                break;
-            }
+    }
 
-            match self.recv.try_recv() {
+    /// Fill buf with what is available (non-blocking).  If the last byte
+    /// read is an escape then pause briefly for the rest of the sequence.
+    fn read_available(&mut self, buf: &mut [u8], mut total: usize) -> io::Result<usize> {
+        let mut last_byte = if total > 0 { buf[total - 1] } else { b'\0' };
+        while total < buf.len() {
+            match self.try_next() {
                 Ok(Ok(b)) => {
                     last_byte = b;
                     buf[total] = b;
@@ -183,14 +173,39 @@ impl SysConsoleIn {
                 Err(TryRecvError::Empty) if last_byte == b'\x1B' => {
                     // If last byte was an escape small pause for the next byte
                     // in case it is an escape code...
-                    self.poll_timeout(Duration::from_millis(3));
+                    self.poll_timeout(ESCAPE_WAIT);
                     last_byte = b'\0';
                 }
+                Err(TryRecvError::Empty) if total == 0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "No console input available.",
+                    ));
+                }
+                // Read what we can or EOF (thread exited) on a disconnect.
                 Err(_) => break,
             }
         }
-
         Ok(total)
+    }
+
+    /// Read from the byte stream.
+    ///
+    /// This version blocks, the read from the Read trait does not.
+    pub(crate) fn read_block(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let first = match self.peeked.take() {
+            Some(val) => val,
+            None => match self.recv.recv() {
+                Ok(val) => val,
+                // Reader thread is gone, EOF.
+                Err(_) => return Ok(0),
+            },
+        };
+        buf[0] = first?;
+        self.read_available(buf, 1)
     }
 }
 
@@ -199,47 +214,20 @@ impl Read for SysConsoleIn {
     ///
     /// This read is non-blocking.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut total = 0;
-        let mut last_byte = b'\0';
-
-        loop {
-            if total >= buf.len() {
-                break;
-            }
-
-            match self.recv.try_recv() {
-                Ok(Ok(b)) => {
-                    last_byte = b;
-                    buf[total] = b;
-                    total += 1;
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(TryRecvError::Empty) if last_byte == b'\x1B' => {
-                    // If last byte was an escape small pause for the next byte
-                    // in case it is an escape code...
-                    self.poll_timeout(Duration::from_millis(3));
-                    last_byte = b'\0';
-                }
-                Err(TryRecvError::Empty) if total == 0 => {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, ""))
-                }
-                Err(_) => break,
-            }
+        if buf.is_empty() {
+            return Ok(0);
         }
-
-        Ok(total)
+        self.read_available(buf, 0)
     }
 }
 
 impl Write for SysConsoleOut {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.tty.write(buf)
-        //io::stdout().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.tty.flush()
-        //io::stdout().flush()
     }
 }
 

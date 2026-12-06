@@ -1,7 +1,7 @@
 //! Support access to the console.
 //!
-//! The input and output are split and are accessed in a way very similiar to
-//! stdin/stdout with a similiar interface.  The console will be attached to
+//! The input and output are split and are accessed in a way very similar to
+//! stdin/stdout with a similar interface.  The console will be attached to
 //! /dev/tty on unix and CONIN$/CONOUT$ on Windows.  This means it bypasses
 //! stdin/out, if they were not redirected then they should be the same but
 //! even if redirected conin()/conout() will attach to the tty or console
@@ -15,10 +15,10 @@
 
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use lazy_static::lazy_static;
-use parking_lot::*;
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use crate::event::Event;
 use crate::input::event_and_raw;
@@ -29,8 +29,6 @@ fn make_tty_in() -> io::Result<ReentrantMutex<RefCell<ConsoleIn>>> {
     Ok(ReentrantMutex::new(RefCell::new(ConsoleIn {
         syscon,
         leftover: None,
-        blocking: true,
-        read_timeout: None,
     })))
 }
 
@@ -42,11 +40,16 @@ fn make_tty_out() -> io::Result<ReentrantMutex<RefCell<ConsoleOut>>> {
     })))
 }
 
-lazy_static! {
-    // Provide a protected singletons for the console.  There is only one so
-    // try to enforce that to avoid a myriad of issues (split into in and out).
-    static ref CONSOLE_IN: io::Result<ReentrantMutex<RefCell<ConsoleIn>>> = make_tty_in();
-    static ref CONSOLE_OUT: io::Result<ReentrantMutex<RefCell<ConsoleOut>>> = make_tty_out();
+// Protected singletons for the console.  There is only one so try to enforce
+// that to avoid a myriad of issues (split into in and out).
+static CONSOLE_IN: LazyLock<io::Result<ReentrantMutex<RefCell<ConsoleIn>>>> =
+    LazyLock::new(make_tty_in);
+static CONSOLE_OUT: LazyLock<io::Result<ReentrantMutex<RefCell<ConsoleOut>>>> =
+    LazyLock::new(make_tty_out);
+
+/// Make a new owned error that describes a (static) console init error.
+fn init_error(err: &io::Error) -> io::Error {
+    io::Error::new(err.kind(), err.to_string())
 }
 
 /// Initialize the console lib.
@@ -59,85 +62,72 @@ lazy_static! {
 /// even if con_init() is not used- they return a result so will not panic.
 pub fn con_init() -> io::Result<()> {
     if let Err(err) = &*CONSOLE_IN {
-        return Err(io::Error::new(err.kind(), err));
+        return Err(init_error(err));
     }
     if let Err(err) = &*CONSOLE_OUT {
-        return Err(io::Error::new(err.kind(), err));
+        return Err(init_error(err));
     }
     Ok(())
 }
 
-/// Lock and return read side of the tty/console for the application.
+/// Return a handle to the read side of the tty/console.
 ///
-/// This provides a Read object that is connected to /dev/tty (unix) or
-/// the console (windows).  This will not read the piped standard input, but
-/// rather read from the TTY or console device, since reading asyncronized
-/// from piped input would rarely make sense. In other words, if you pipe
-/// standard output from another process, it won't be reflected in the stream
-/// returned by this function, as this represents the TTY/console device, and
-/// not the piped standard input.  This version returns an Error if the console
-/// was not setup properly and coninit() is optional with it.
+/// The handle is connected to `/dev/tty` (unix) or `CONIN$` (Windows), not to
+/// standard input, so piped/redirected stdin is never read through it.  Like
+/// [`std::io::Stdin`] each operation locks the console; use [`Conin::lock`]
+/// to hold the lock across several operations.
+///
+/// Returns an error if there is no tty/console.  Calling [`con_init`] first is
+/// optional with this function.
 pub fn conin_r() -> io::Result<Conin> {
     match &*CONSOLE_IN {
         Ok(conin) => Ok(Conin { inner: conin }),
-        Err(err) => Err(io::Error::new(err.kind(), err)),
+        Err(err) => Err(init_error(err)),
     }
 }
 
-/// Lock and return write side of the tty/console for the application.
+/// Return a handle to the write side of the tty/console.
 ///
-/// This provides a Write object that is connected to /dev/tty (unix) or
-/// the console (windows).  This will not write to standard output (if it is
-/// not the tty/console), but rather write to the TTY or console device.
-/// In other words, if you pipe standard output to another process things you
-/// write to conout() will not go into the pipe but will go to the terminal.
-/// This version returns an Error if the console was not setup properly and
-/// coninit() is optional with it.
+/// The handle is connected to `/dev/tty` (unix) or `CONOUT$` (Windows), not to
+/// standard output, so output written to it goes to the terminal even if
+/// stdout is piped/redirected.  Like [`std::io::Stdout`] each operation locks
+/// the console; use [`Conout::lock`] to hold the lock across several
+/// operations.
+///
+/// Returns an error if there is no tty/console.  Calling [`con_init`] first is
+/// optional with this function.
 pub fn conout_r() -> io::Result<Conout> {
     match &*CONSOLE_OUT {
         Ok(conout) => Ok(Conout { inner: conout }),
-        Err(err) => Err(io::Error::new(err.kind(), err)),
+        Err(err) => Err(init_error(err)),
     }
 }
 
-/// Lock and return read side of the tty/console for the application.
+/// Return a handle to the read side of the tty/console.
 ///
-/// This provides a Read object that is connected to /dev/tty (unix) or
-/// the console (windows).  This will not read the piped standard input, but
-/// rather read from the TTY or console device, since reading asyncronized
-/// from piped input would rarely make sense. In other words, if you pipe
-/// standard output from another process, it won't be reflected in the stream
-/// returned by this function, as this represents the TTY/console device, and
-/// not the piped standard input.  This will always return the the locked
-/// input console, will panic if it does not exit.  Always call coninit() once
-/// and do not call conin() if it returns an error.
+/// Same as [`conin_r`] but panics if there is no tty/console.  Call
+/// [`con_init`] first and do not call this if it returned an error.
 pub fn conin() -> Conin {
     match &*CONSOLE_IN {
         Ok(conin) => Conin { inner: conin },
         Err(err) => {
             eprintln!("Called conin() when no input console exists!");
-            eprintln!("Did you call coninit() first and check for an error?");
+            eprintln!("Did you call con_init() first and check for an error?");
             panic!("conin() failed: {}", err);
         }
     }
 }
 
-/// Lock and return write side of the tty/console for the application.
+/// Return a handle to the write side of the tty/console.
 ///
-/// This provides a Write object that is connected to /dev/tty (unix) or
-/// the console (windows).  This will not write to standard output (if it is
-/// not the tty/console), but rather write to the TTY or console device.
-/// In other words, if you pipe standard output to another process things you
-/// write to conout() will not go into the pipe but will go to the terminal.
-/// This will always return the the locked output console, will panic if it
-/// does not exit.  Always call coninit() once and do not call conout() if it
-/// returns an error.
+/// Same as [`conout_r`] but panics if there is no tty/console.  Call
+/// [`con_init`] first and do not call this if it returned an error.
 pub fn conout() -> Conout {
     match &*CONSOLE_OUT {
         Ok(conout) => Conout { inner: conout },
         Err(err) => {
             eprintln!("Called conout() when no output console exists!");
-            eprintln!("Did you call coninit() first and check for an error?");
+            eprintln!("Did you call con_init() first and check for an error?");
             panic!("conout() failed: {}", err);
         }
     }
@@ -150,7 +140,7 @@ pub trait ConsoleWrite: Write {
     /// This call needs to also lock the conin (conout will have been locked
     /// already).  If it can not lock conin it will return an error of kind
     /// WouldBlock.
-    /// On success returns the previos raw mode value (true if was in raw mode
+    /// On success returns the previous raw mode value (true if was in raw mode
     /// before call).
     fn set_raw_mode(&mut self, mode: bool) -> io::Result<bool>;
 
@@ -169,12 +159,12 @@ pub trait ConsoleRead: Read {
         timeout: Option<Duration>,
     ) -> Option<io::Result<(Event, Vec<u8>)>>;
 
-    /// Return when more data is avialable or timeout is reached.
+    /// Return when more data is available or timeout is reached.
     /// If timeout is None will poll until data is available.
     /// Returns true if more data was ready, false if timed out.
     ///
     /// Calls to a get_* function or read should return data now.
-    /// Assume this can be interupted.
+    /// Assume this can be interrupted.
     fn poll(&mut self, timeout: Option<Duration>) -> bool;
 
     /// Read data (like read) but with an optional timeout.
@@ -187,8 +177,8 @@ pub trait ConsoleRead: Read {
 
 /// Represents the input side of the tty/console terminal.
 ///
-/// This is a singleton that aquires a lock to access the console (similiar to
-/// Stdin).  It should be used to access the tty/terminal to avoid conflicts
+/// This is a singleton that acquires a lock to access the console (similar to
+/// Stdin/Stdout).  It should be used to access the tty/terminal to avoid conflicts
 /// and other issues.
 pub struct Conin {
     inner: &'static ReentrantMutex<RefCell<ConsoleIn>>,
@@ -240,8 +230,8 @@ impl Read for Conin {
 
 /// Represents the output side of the tty/console terminal.
 ///
-/// This is a singleton that aquires a lock to access the console (similiar to
-/// Stdin).  It should be used to access the tty/terminal to avoid conflicts
+/// This is a singleton that acquires a lock to access the console (similar to
+/// Stdin/Stdout).  It should be used to access the tty/terminal to avoid conflicts
 /// and other issues.
 pub struct Conout {
     inner: &'static ReentrantMutex<RefCell<ConsoleOut>>,
@@ -290,14 +280,13 @@ impl Write for Conout {
 
 /// Represents the input side of the tty/console terminal.
 ///
-/// This is a singleton that aquires a lock to access the console (similiar to
-/// Stdin).  It should be used to access the tty/terminal to avoid conflicts
+/// This is a singleton that acquires a lock to access the console (similar to
+/// Stdin/Stdout).  It should be used to access the tty/terminal to avoid conflicts
 /// and other issues.
 pub struct ConsoleIn {
     syscon: SysConsoleIn,
+    /// A byte read (but not used) while parsing the last event.
     leftover: Option<u8>,
-    blocking: bool,
-    read_timeout: Option<Duration>,
 }
 
 /// A locked console input device.
@@ -307,8 +296,8 @@ pub struct ConsoleInLock<'a> {
 
 /// Represents the output side of the tty/console terminal.
 ///
-/// This is a singleton that aquires a lock to access the console (similiar to
-/// Stdin).  It should be used to access the tty/terminal to avoid conflicts
+/// This is a singleton that acquires a lock to access the console (similar to
+/// Stdin/Stdout).  It should be used to access the tty/terminal to avoid conflicts
 /// and other issues.
 pub struct ConsoleOut {
     syscon: SysConsoleOut,
@@ -325,25 +314,16 @@ impl ConsoleRead for ConsoleIn {
         &mut self,
         timeout: Option<Duration>,
     ) -> Option<io::Result<(Event, Vec<u8>)>> {
-        let old_block = self.blocking;
-        let old_timeout = self.read_timeout.take();
-        if timeout.is_none() {
-            self.blocking = true;
-        } else {
-            self.blocking = false;
-            self.read_timeout = timeout;
-        }
         let mut leftover = self.leftover.take();
-        let mut guard = scopeguard::guard(self, |s| {
-            s.blocking = old_block;
-            s.read_timeout = old_timeout;
-        });
-        let res = event_and_raw(&mut *guard, &mut leftover);
-        guard.leftover = leftover;
+        let res = event_and_raw(self, timeout, &mut leftover);
+        self.leftover = leftover;
         res
     }
 
     fn poll(&mut self, timeout: Option<Duration>) -> bool {
+        if self.leftover.is_some() {
+            return true;
+        }
         if let Some(timeout) = timeout {
             self.syscon.poll_timeout(timeout)
         } else {
@@ -353,6 +333,14 @@ impl ConsoleRead for ConsoleIn {
     }
 
     fn read_timeout(&mut self, buf: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(byte) = self.leftover.take() {
+            // Do not lose a byte left over from parsing an event.
+            buf[0] = byte;
+            return Ok(1);
+        }
         if let Some(timeout) = timeout {
             if self.poll(Some(timeout)) {
                 self.syscon.read(buf)
@@ -369,27 +357,9 @@ impl ConsoleRead for ConsoleIn {
 }
 
 impl Read for ConsoleIn {
+    /// Blocking read from the console.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.blocking {
-            self.syscon.read_block(buf)
-        } else {
-            let mut do_read = true;
-            if let Some(timeout) = self.read_timeout {
-                do_read = self.poll(Some(timeout));
-            }
-            if do_read {
-                // Assume we may be reading an CSI or something so allow a small
-                // window for more data.
-                self.read_timeout = Some(Duration::from_millis(10));
-                self.syscon.read(buf)
-            } else {
-                self.read_timeout = None;
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Timed out on console read.",
-                ))
-            }
-        }
+        self.read_timeout(buf, None)
     }
 }
 

@@ -8,46 +8,64 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
 
 jobs:
-  build-linux:
-
+  lint:
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
     - name: Format
-      run: cargo fmt --verbose -- --check
+      run: cargo fmt --check
     - name: Clippy
-      run: cargo clippy --verbose -- -D warnings
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
+      run: cargo clippy --all-targets
+    - name: Docs
+      run: cargo doc --no-deps
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    # Keep in sync with rust-version in Cargo.toml.
+    - uses: dtolnay/rust-toolchain@1.97
+    - name: Check
+      run: cargo check --all-targets
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+    # The console tests need a tty, script provides one.
     - name: Run tests
-      run: script -e -c "cargo test --verbose"
+      run: script -e -c "cargo test --verbose" /dev/null
 
-  build-macos:
-
+  test-macos:
     runs-on: macos-latest
-
     steps:
-    - uses: actions/checkout@v2
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Clippy
+      run: cargo clippy --all-targets
+    # The console tests need a tty, script provides one.
+    - name: Run tests
+      run: script -q /dev/null cargo test --verbose
 
-  build-windows:
-
+  test-windows:
     runs-on: windows-latest
-
     steps:
-    - uses: actions/checkout@v2
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Clippy
+      run: cargo clippy --all-targets
+    # No console on the runner, only run the input parsing tests.
+    - name: Run tests
+      run: cargo test --verbose --lib -- event:: input::
