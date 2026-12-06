@@ -23,12 +23,19 @@ changed where it was buggy (noted below).
   builds (integer overflow), invalid button bytes (below 32) are now reported
   as unsupported.
 - An Esc key press that arrives in the same read as the previous key (typing
-  fast, key repeat, pasted input) is now reported as Esc.  Previously it was
-  lost or blocked until the next key press and merged with it.
+  fast, pasted input) is now reported as Esc.  Previously it was lost or
+  blocked until the next key press and merged with it.
+- Several Esc presses that arrive together (fast or held down Esc) are now
+  reported as that many Esc keys, they used to be merged into Alt-Esc.  Note
+  that a terminal that encodes Alt + special key as ESC + sequence (rxvt
+  Alt + arrow, `ESC ESC [ A`) is now reported as Esc then the key (it used to
+  be Alt-Esc, `[` and `A`).
 - Bytes after the first byte of an event are now read with a short (50ms)
   timeout, so a lone `ESC O` or `ESC [` is reported as Alt-O/Alt-[ instead of
   blocking until the next key press.
 - rxvt mouse wheel down was reported as wheel up.
+- Alt + Enter/Tab are now `Char('\n')`/`Char('\t')` with `KeyMod::Alt`, they
+  were reported as Alt+Ctrl+M/I.
 - Alt + a non-ASCII char (e.g. Alt-é) now reports the char, not its first
   UTF-8 byte as a Latin-1 char.
 - A stray/invalid UTF-8 byte no longer consumes up to three following input
@@ -40,8 +47,9 @@ changed where it was buggy (noted below).
   parsed as the unmodified key.
 - `Event::Unsupported` now always contains the raw bytes of the sequence (some
   cases returned the parsed numbers instead).
-- Private CSI sequences (e.g. device attribute replies) are consumed whole
-  instead of turning their tail into key presses.
+- Private CSI sequences and mode reports (e.g. device attribute replies,
+  `ESC [ 4 ; 2 $ y`) are consumed whole instead of turning their tail into
+  key presses.
 - rxvt shifted special keys (`ESC [ 3 $`) no longer swallow the next key and
   are reported as Shift+key, `ESC [ x @` is Ctrl+Shift+key.
 - Cursor keys and Home/End in application mode (`ESC O A` etc.) are now
@@ -55,14 +63,25 @@ changed where it was buggy (noted below).
   return a spurious `WouldBlock` error, and timeouts are resumed after a
   signal.  Uses `poll(2)` (no `FD_SETSIZE` limit) except on Apple platforms
   where `select(2)` is still required for ttys.
+- Waiting with a huge timeout (e.g. `Duration::MAX`) waits (practically)
+  forever.  Unix: long timeouts no longer return early (select rejected
+  timeouts over 1e8 seconds, poll's are limited to about 24 days).
 - Unix: `terminal_size()`/`terminal_size_pixels()` no longer leak a file
   descriptor when the ioctl fails.
 - Windows: `terminal_size()` no longer leaks a console handle on every call.
-- Windows: the input thread reads in blocks instead of a byte per syscall.
+- Windows: the input thread reads in blocks instead of a byte per syscall,
+  backs off on read errors and gives up (EOF) after 100 consecutive errors
+  instead of spinning.
+- Windows: input bytes read just before a read error are no longer dropped.
+- Windows: the console input handle used for raw mode stays valid if the
+  input thread exits.
+- Windows: a blocking read after the input thread has exited returns EOF
+  (`Ok(0)`, so `get_event()` returns `None`) like unix, instead of an error.
 - `ConsoleIn` reads and polls now return a byte left over from parsing an
   event instead of skipping it.
 - `cursor::cursor_pos()` could panic on a `Duration` underflow near its
-  timeout.
+  timeout, and returned wrong coordinates if non-ASCII input preceded the
+  reply.
 - `MouseTerminal`, `HideCursor` and `AlternateScreen` no longer panic in
   `drop` on a write error (which would abort if already unwinding) and now
   flush.

@@ -85,37 +85,56 @@ pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
     timeout: Option<Duration>,
     leftover: &mut Option<u8>,
 ) -> Option<io::Result<(Event, Vec<u8>)>> {
-    if let Some(ch) = leftover.take() {
-        // we have a leftover byte, use it
-        return Some(parse_event(ch, &mut SequenceBytes { source }));
-    }
+    const ESC: u8 = b'\x1B';
+    let esc_key = || Ok((Event::Key(Key::new(KeyCode::Esc)), vec![ESC]));
 
-    // Here we read two bytes at a time. We need to distinguish between single ESC key presses,
-    // and escape sequences (which start with ESC or a x1B byte). The idea is that if this is
-    // an escape sequence, we will read multiple bytes (the first byte being ESC) but if this
-    // is a single ESC keypress, we will only read a single byte.
-    let mut buf = [0u8; 2];
-    let res = match source.read_timeout(&mut buf, timeout) {
-        Ok(0) => return None,
-        Ok(1) => match buf[0] {
-            b'\x1B' => Ok((Event::Key(Key::new(KeyCode::Esc)), vec![b'\x1B'])),
-            c => parse_event(c, &mut SequenceBytes { source }),
-        },
-        Ok(2) => {
-            let option_iter = &mut Some(buf[1]).into_iter();
-            let result = {
-                let mut iter = option_iter.map(Ok).chain(SequenceBytes { source });
-                parse_event(buf[0], &mut iter)
-            };
-            // If the option_iter wasn't consumed, keep the byte for later.
-            *leftover = option_iter.next();
-            result
+    // Get the first byte of the event and the next byte if it is already
+    // known.
+    let (first, second) = if let Some(ch) = leftover.take() {
+        // We have a leftover byte, use it.
+        if ch == ESC {
+            // Need the next byte to tell an Esc from an escape sequence.
+            match (SequenceBytes { source }).next() {
+                Some(Ok(next)) => (ch, Some(next)),
+                // Nothing (more) is ready, this was the Esc key.
+                _ => return Some(esc_key()),
+            }
+        } else {
+            (ch, None)
         }
-        Ok(_) => unreachable!(),
-        Err(e) => Err(e),
+    } else {
+        // Here we read two bytes at a time. We need to distinguish between single ESC key
+        // presses, and escape sequences (which start with ESC or a x1B byte). The idea is that
+        // if this is an escape sequence, we will read multiple bytes (the first byte being ESC)
+        // but if this is a single ESC keypress, we will only read a single byte.
+        let mut buf = [0u8; 2];
+        match source.read_timeout(&mut buf, timeout) {
+            Ok(0) => return None,
+            Ok(1) if buf[0] == ESC => return Some(esc_key()),
+            Ok(1) => (buf[0], None),
+            Ok(2) => (buf[0], Some(buf[1])),
+            Ok(_) => unreachable!(),
+            Err(e) => return Some(Err(e)),
+        }
     };
 
-    Some(res)
+    if first == ESC && second == Some(ESC) {
+        // Two (or more) Esc presses arrived together (fast or held down
+        // Esc), report one Esc and keep the next for the following event.
+        // Note this means a terminal that sends Alt-<seq> as ESC <seq> (rxvt
+        // Alt + arrow for instance) is reported as Esc then <seq>.
+        *leftover = Some(ESC);
+        return Some(esc_key());
+    }
+
+    let option_iter = &mut second.into_iter();
+    let result = {
+        let mut iter = option_iter.map(Ok).chain(SequenceBytes { source });
+        parse_event(first, &mut iter)
+    };
+    // If the option_iter wasn't consumed, keep the byte for later.
+    *leftover = option_iter.next();
+    Some(result)
 }
 
 fn parse_event<I>(item: u8, iter: &mut I) -> io::Result<(Event, Vec<u8>)>
@@ -128,8 +147,8 @@ where
             buf.push(byte);
         }
     });
-    // event::parse_event only fails if iter does, it reports bad input as
-    // Event::Unsupported.
+    // event::parse_event reports bad or incomplete input (including an
+    // iterator error mid sequence) as Event::Unsupported (or Esc).
     let event = event::parse_event(item, &mut iter);
     event.map(|e| (e, buf))
 }
@@ -479,6 +498,23 @@ mod test {
         let mut st = b"x\x1B".keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('x')));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
+        assert!(st.next().is_none());
+    }
+
+    #[test]
+    fn test_repeated_esc() {
+        // Held down (or quickly repeated) Esc is several Escs, not Alt-Esc.
+        let mut st = b"\x1B\x1B".keys();
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
+        assert!(st.next().is_none());
+
+        let mut st = b"x\x1B\x1B\x1B\x1B[A".keys();
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('x')));
+        for _ in 0..3 {
+            assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
+        }
+        assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Up));
         assert!(st.next().is_none());
     }
 

@@ -19,6 +19,12 @@ const RAW_MODE_IN_MASK: u32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PRO
 /// How long to wait for more input after an escape byte.
 const ESCAPE_WAIT: Duration = Duration::from_millis(3);
 
+/// Consecutive read errors before the reader thread gives up (EOF).
+const MAX_READ_ERRORS: u32 = 100;
+
+/// Pause after a read error so a persistent error does not spin.
+const READ_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
 fn open_console(name: &str) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open(name)
 }
@@ -38,25 +44,37 @@ fn set_console_mode(handle: RawHandle, mode: u32) -> io::Result<()> {
 /// Open and return the read side of a console.
 pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
     let tty = open_console("CONIN$")?;
-    let handle = tty.as_raw_handle();
-    let normal_mode = get_console_mode(handle)? | ENABLE_VIRTUAL_TERMINAL_INPUT;
-    set_console_mode(handle, normal_mode)?;
+    let normal_mode = get_console_mode(tty.as_raw_handle())? | ENABLE_VIRTUAL_TERMINAL_INPUT;
+    set_console_mode(tty.as_raw_handle(), normal_mode)?;
 
-    // The reader thread owns the file (so the handle stays open as long as it
-    // runs, which is for the life of the program).
+    // The reader thread gets its own (duplicated) handle so SysConsoleIn's
+    // handle stays valid for console mode changes even if the thread exits.
+    let mut reader = tty.try_clone()?;
     let (send, recv) = channel();
     thread::spawn(move || {
-        let mut tty = tty;
         let mut buf = [0_u8; 1024];
+        let mut errors = 0;
         loop {
-            let res = match tty.read(&mut buf) {
+            let res = match reader.read(&mut buf) {
                 // EOF, dropping send will disconnect the channel.
                 Ok(0) => return,
-                Ok(n) => buf[..n].iter().try_for_each(|b| send.send(Ok(*b))),
+                Ok(n) => {
+                    errors = 0;
+                    buf[..n].iter().try_for_each(|b| send.send(Ok(*b)))
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // Report the error and keep reading (errors such as an
-                // aborted read on Ctrl-C can be transient).
-                Err(e) => send.send(Err(e)),
+                Err(e) => {
+                    // Report the error and keep reading (errors such as an
+                    // aborted read on Ctrl-C can be transient) but give up
+                    // (EOF) if it keeps failing.
+                    errors += 1;
+                    if errors > MAX_READ_ERRORS {
+                        return;
+                    }
+                    let res = send.send(Err(e));
+                    thread::sleep(READ_ERROR_BACKOFF);
+                    res
+                }
             };
             if res.is_err() {
                 // Receiver is gone.
@@ -68,7 +86,7 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
         recv,
         peeked: None,
         normal_mode,
-        handle: handle as usize,
+        tty,
     })
 }
 
@@ -99,8 +117,8 @@ pub struct SysConsoleIn {
     peeked: Option<io::Result<u8>>,
     /// The "normal" console attribs for in.
     normal_mode: u32,
-    /// Handle to CONIN$ (owned by the reader thread).
-    handle: usize,
+    /// CONIN$ (the reader thread has its own handle).
+    tty: File,
 }
 
 impl SysConsoleOut {
@@ -168,6 +186,11 @@ impl SysConsoleIn {
                     last_byte = b;
                     buf[total] = b;
                     total += 1;
+                }
+                // Return what was read, report the error on the next read.
+                Ok(Err(e)) if total > 0 => {
+                    self.peeked = Some(Err(e));
+                    break;
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(TryRecvError::Empty) if last_byte == b'\x1B' => {
@@ -239,6 +262,6 @@ impl AsRawHandle for SysConsoleOut {
 
 impl AsRawHandle for SysConsoleIn {
     fn as_raw_handle(&self) -> RawHandle {
-        self.handle as RawHandle
+        self.tty.as_raw_handle()
     }
 }

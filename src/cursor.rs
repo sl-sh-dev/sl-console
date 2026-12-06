@@ -206,8 +206,9 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
         if let Ok(read_str) = String::from_utf8(read_chars)
             && let Some(beg) = read_str.rfind('[')
         {
-            let coords: String = read_str.chars().skip(beg + 1).collect();
-            let mut nums = coords.split(';');
+            // rfind returns a byte index (there may be non-ASCII input before
+            // the reply).
+            let mut nums = read_str[beg + 1..].split(';');
             if let (Some(cy), Some(cx)) = (nums.next(), nums.next())
                 && let (Ok(cy), Ok(cx)) = (cy.parse::<u16>(), cx.parse::<u16>())
             {

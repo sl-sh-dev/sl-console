@@ -107,16 +107,24 @@ impl SysConsoleIn {
     }
 }
 
+/// Longest single wait passed to poll/select.  Longer timeouts are waited
+/// in slices (select rejects tv_sec > 1e8 and poll takes c_int milliseconds).
+const MAX_WAIT_SLICE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Wait for fd to be readable or until timeout (forever if None).
 ///
 /// Returns Ok(true) if fd is readable and Ok(false) on timeout.  Signal
 /// interruptions are retried with the remaining time.
 fn wait_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
-    let deadline = timeout.map(|t| Instant::now() + t);
+    // A timeout too large to represent as an Instant is the same as forever.
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        match wait_readable_once(fd, remaining) {
+        let slice = remaining.unwrap_or(MAX_WAIT_SLICE).min(MAX_WAIT_SLICE);
+        match wait_readable_once(fd, slice) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            // Timed out a slice but not the whole timeout.
+            Ok(false) if remaining.is_none_or(|r| r > slice) => continue,
             res => return res,
         }
     }
@@ -125,21 +133,18 @@ fn wait_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
 // poll(2) does not work with tty devices on macOS (and friends) so use select
 // there.  Everywhere else use poll to avoid the FD_SETSIZE limit of select.
 #[cfg(not(target_vendor = "apple"))]
-fn wait_readable_once(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
+fn wait_readable_once(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout_ms: libc::c_int = match timeout {
-        // Round up so a small non-zero timeout does not become a busy loop.
-        Some(t) => t
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .try_into()
-            .unwrap_or(libc::c_int::MAX),
-        None => -1,
-    };
+    // Round up so a small non-zero timeout does not become a busy loop.
+    let timeout_ms: libc::c_int = timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .try_into()
+        .unwrap_or(libc::c_int::MAX);
     // SAFETY: pfd is a valid pollfd and we pass a count of 1.
     let res = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if res < 0 {
@@ -151,7 +156,7 @@ fn wait_readable_once(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> 
 }
 
 #[cfg(target_vendor = "apple")]
-fn wait_readable_once(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
+fn wait_readable_once(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     use libc::{fd_set, suseconds_t, time_t, timeval};
 
     if fd < 0 || fd as usize >= libc::FD_SETSIZE {
@@ -167,13 +172,10 @@ fn wait_readable_once(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> 
         libc::FD_ZERO(&mut rfdset);
         libc::FD_SET(fd, &mut rfdset);
     }
-    let mut tv = timeout.map(|t| timeval {
-        tv_sec: t.as_secs() as time_t,
-        tv_usec: t.subsec_micros() as suseconds_t,
-    });
-    let tv_ptr = match tv.as_mut() {
-        Some(tv) => tv as *mut timeval,
-        None => std::ptr::null_mut(),
+    // timeout is at most MAX_WAIT_SLICE so fits in time_t and select's limit.
+    let mut tv = timeval {
+        tv_sec: timeout.as_secs() as time_t,
+        tv_usec: timeout.subsec_micros() as suseconds_t,
     };
     // SAFETY: all pointers are valid or null as allowed by select.
     let res = unsafe {
@@ -182,7 +184,7 @@ fn wait_readable_once(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> 
             &mut rfdset,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            tv_ptr,
+            &mut tv,
         )
     };
     if res < 0 {
@@ -207,5 +209,32 @@ impl AsRawFd for SysConsoleOut {
 impl AsRawFd for SysConsoleIn {
     fn as_raw_fd(&self) -> RawFd {
         self.tty.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::os::unix::io::FromRawFd;
+
+    fn pipe() -> (File, File) {
+        let mut fds = [0; 2];
+        // SAFETY: fds is a valid array of two fds for pipe to fill in.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the fds were just created and are owned by the Files.
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn test_wait_readable() {
+        let (read, mut write) = pipe();
+        let fd = read.as_raw_fd();
+        // Nothing to read, times out.
+        assert!(!wait_readable(fd, Some(Duration::from_millis(10))).unwrap());
+        write.write_all(b"x").unwrap();
+        assert!(wait_readable(fd, Some(Duration::from_millis(10))).unwrap());
+        // Huge timeouts used to panic (Instant overflow).
+        assert!(wait_readable(fd, Some(Duration::MAX)).unwrap());
+        assert!(wait_readable(fd, None).unwrap());
     }
 }

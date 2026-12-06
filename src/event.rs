@@ -166,9 +166,9 @@ pub enum KeyMod {
 /// Parse an Event from `item` and possibly subsequent bytes through `iter`.
 ///
 /// Input that can not be parsed is returned as [`Event::Unsupported`] holding
-/// the bytes that were consumed, so this only returns an error if `iter`
-/// does.  If `iter` ends (or errors) right after an Esc byte the result is the
-/// Esc key, if it ends in the middle of a sequence the sequence is
+/// the bytes that were consumed, so this does not currently return an error.
+/// If `iter` ends (or errors) right after an Esc byte the result is the Esc
+/// key, if it ends (or errors) in the middle of a sequence the sequence is
 /// unsupported.
 pub fn parse_event<I>(item: u8, iter: &mut I) -> io::Result<Event>
 where
@@ -260,6 +260,9 @@ where
             None | Some(Err(_)) => Ok(key_mod(KeyCode::Char('['), KeyMod::Alt)),
             Some(Ok(first)) => parse_csi_from(first, iter),
         },
+        // Consistent with the unmodified enter and tab keys.
+        Some(Ok(b'\n' | b'\r')) => Ok(key_mod(KeyCode::Char('\n'), KeyMod::Alt)),
+        Some(Ok(b'\t')) => Ok(key_mod(KeyCode::Char('\t'), KeyMod::Alt)),
         Some(Ok(c @ b'\x01'..=b'\x1A')) => Ok(key_mod(
             KeyCode::Char((c - 0x1 + b'a') as char),
             KeyMod::AltCtrl,
@@ -416,8 +419,9 @@ where
 /// Read the parameter (and intermediate) bytes of a CSI sequence up to and
 /// including the final byte.  Returns the parameter bytes and the final byte.
 ///
-/// If `rxvt_dollar` then treat a '$' as a final byte (rxvt sends shifted
-/// special keys as ESC [ x $).
+/// If `rxvt_dollar` then treat a '$' after a single parameter as a final byte
+/// (rxvt sends shifted special keys as ESC [ x $).  Otherwise '$' is an
+/// intermediate byte (ESC [ 4 ; 2 $ y for instance).
 fn read_csi_params<I>(
     mut params: Vec<u8>,
     iter: &mut I,
@@ -430,7 +434,9 @@ where
         match iter.next() {
             // The final byte of a CSI sequence is in the range 64-126.
             Some(Ok(c @ 64..=126)) => return Ok((params, c)),
-            Some(Ok(b'$')) if rxvt_dollar => return Ok((params, b'$')),
+            Some(Ok(b'$')) if rxvt_dollar && !params.contains(&b';') => {
+                return Ok((params, b'$'));
+            }
             Some(Ok(c)) if params.len() < MAX_CSI_PARAM_LEN => params.push(c),
             Some(Ok(_)) => return Err(parse_error("CSI sequence too long")),
             None | Some(Err(_)) => return Err(parse_error("Incomplete CSI sequence")),
@@ -1006,6 +1012,19 @@ mod test {
                 "\u{7f}",
                 Event::Key(Key::new_mod(KeyCode::Backspace, KeyMod::Alt)),
             ),
+            // Alt + enter and tab.
+            (
+                "\r",
+                Event::Key(Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt)),
+            ),
+            (
+                "\n",
+                Event::Key(Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt)),
+            ),
+            (
+                "\t",
+                Event::Key(Key::new_mod(KeyCode::Char('\t'), KeyMod::Alt)),
+            ),
             // Alt + non-ASCII char.
             (
                 "é",
@@ -1093,6 +1112,8 @@ mod test {
         // Private sequences are consumed whole (not turned into key presses).
         assert_unsupported(b"[?1;2c");
         assert_unsupported(b"[>0;276;0c");
+        // DECRPM reply ($ is an intermediate byte here, not rxvt shift).
+        assert_unsupported(b"[4;2$y");
         // Overly long sequence.
         let mut long = b"[".to_vec();
         long.extend(std::iter::repeat_n(b'1', 100));
