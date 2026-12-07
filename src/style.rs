@@ -27,3 +27,37 @@ derive_csi_sequence!(
     "29m"
 );
 derive_csi_sequence!("Framed text (not widely supported).", Framed, "51m");
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_styles() {
+        let all: [(&dyn fmt::Display, &str); 17] = [
+            (&Reset, "m"),
+            (&Bold, "1m"),
+            (&Faint, "2m"),
+            (&Italic, "3m"),
+            (&Underline, "4m"),
+            (&Blink, "5m"),
+            (&Invert, "7m"),
+            (&CrossedOut, "9m"),
+            // Not 21 (double underline).
+            (&NoBold, "22m"),
+            (&NoFaint, "22m"),
+            (&NoItalic, "23m"),
+            (&NoUnderline, "24m"),
+            (&NoBlink, "25m"),
+            (&NoInvert, "27m"),
+            (&NoCrossedOut, "29m"),
+            (&Framed, "51m"),
+            (&Bold, "1m"),
+        ];
+        for (style, code) in all {
+            assert_eq!(style.to_string(), format!("\x1B[{code}"));
+        }
+        let s: &str = NoBold.as_ref();
+        assert_eq!(s, "\x1B[22m");
+    }
+}

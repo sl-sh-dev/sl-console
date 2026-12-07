@@ -39,12 +39,20 @@ changed where it was buggy (noted below).
 - Alt + a non-ASCII char (e.g. Alt-é) now reports the char, not its first
   UTF-8 byte as a Latin-1 char.
 - A stray/invalid UTF-8 byte no longer consumes up to three following input
-  bytes.
+  bytes, and an invalid continuation byte is used for the next event.
+- A truncated sequence followed by an Esc (or other control char) no longer
+  swallows the next sequence: the Esc starts the next event (ECMA-48 cancel).
 - `CSI u` (fixterms) keys with codepoints above 255 are now parsed (they were
-  dropped), `CSI <code> u` without modifiers is supported and Enter is
-  reported as `Char('\n')` (consistent with unmodified Enter).
+  dropped), `CSI <code> u` without modifiers is supported, Enter/Tab are
+  reported as `Char('\n')`/`Char('\t')` (consistent with the unmodified keys)
+  and codepoint 0 as `Null`.  Other control codepoints and the private use
+  area (kitty functional keys) are unsupported instead of chars.
 - A modifier parameter of 1 (no modifiers), e.g. `ESC [ 3 ; 1 ~`, is now
-  parsed as the unmodified key.
+  parsed as the unmodified key.  Modified cursor/F1-F4 keys must have 1 as
+  the first parameter (`ESC [ 1 ; 5 A`) and a cursor position report in
+  column 1 (`ESC [ 24 ; 1 R`) is not mistaken for F3.
+- Empty CSI parameters get their default (1) instead of being dropped, which
+  shifted the following parameters.
 - `Event::Unsupported` now always contains the raw bytes of the sequence (some
   cases returned the parsed numbers instead).
 - Private CSI sequences and mode reports (e.g. device attribute replies,
@@ -53,7 +61,9 @@ changed where it was buggy (noted below).
 - rxvt shifted special keys (`ESC [ 3 $`) no longer swallow the next key and
   are reported as Shift+key, `ESC [ x @` is Ctrl+Shift+key.
 - Cursor keys and Home/End in application mode (`ESC O A` etc.) are now
-  recognized.
+  recognized, as are SS3 keys with a modifier digit (`ESC O 2 P` is
+  Shift-F1, previously only `ESC O 5 P..S` and the final byte leaked out as a
+  key press).
 - SGR/rxvt/X10 mouse events with modifier keys held, and drags with any
   button, are now recognized (drag is `MouseEvent::Hold`, as SGR already
   reported).
@@ -66,22 +76,31 @@ changed where it was buggy (noted below).
 - Waiting with a huge timeout (e.g. `Duration::MAX`) waits (practically)
   forever.  Unix: long timeouts no longer return early (select rejected
   timeouts over 1e8 seconds, poll's are limited to about 24 days).
+- `ConsoleIn` timed reads keep waiting for the rest of the timeout after a
+  spurious wakeup instead of returning `WouldBlock` early.
+- macOS: a tty fd above `FD_SETSIZE` (which select can not use) no longer
+  makes timed reads return immediately in a busy loop, it falls back to
+  checking every 10ms.
 - Unix: `terminal_size()`/`terminal_size_pixels()` no longer leak a file
   descriptor when the ioctl fails.
 - Windows: `terminal_size()` no longer leaks a console handle on every call.
-- Windows: the input thread reads in blocks instead of a byte per syscall,
-  backs off on read errors and gives up (EOF) after 100 consecutive errors
-  instead of spinning.
+- Windows: non-ASCII input is now UTF-8.  The input thread reads with
+  `ReadConsoleW` and converts from UTF-16 (`ReadFile` returned bytes in the
+  console code page, usually not UTF-8).  It also reads in blocks instead of
+  a byte per syscall.
+- Windows: the input thread no longer exits on an empty read (Ctrl-C/Ctrl-Z
+  in cooked mode), which made all following reads EOF, and backs off on read
+  errors instead of spinning.  Its channel is bounded so a persistent error
+  can not use unbounded memory.
 - Windows: input bytes read just before a read error are no longer dropped.
-- Windows: the console input handle used for raw mode stays valid if the
-  input thread exits.
-- Windows: a blocking read after the input thread has exited returns EOF
-  (`Ok(0)`, so `get_event()` returns `None`) like unix, instead of an error.
+- Windows: the console input handle used for raw mode is owned by the
+  console (the input thread uses a duplicate).
 - `ConsoleIn` reads and polls now return a byte left over from parsing an
   event instead of skipping it.
 - `cursor::cursor_pos()` could panic on a `Duration` underflow near its
-  timeout, and returned wrong coordinates if non-ASCII input preceded the
-  reply.
+  timeout, returned wrong coordinates if non-ASCII input preceded the reply
+  and stopped at any typed ahead 'R' (it now reads until a complete
+  `ESC [ row ; col R` reply).
 - `MouseTerminal`, `HideCursor` and `AlternateScreen` no longer panic in
   `drop` on a write error (which would abort if already unwinding) and now
   flush.
@@ -92,7 +111,22 @@ changed where it was buggy (noted below).
   compiled as doc tests.
 - Removed the stale Travis and GitLab CI configs, GitHub Actions now runs
   fmt, clippy, docs, an MSRV check and tests on Linux, macOS and Windows.
-- Examples fixed for clippy, minesweeper now uses a real random seed.
+- Examples fixed for clippy, minesweeper now uses a real random seed, the
+  password examples handle backspace over multi-byte chars.
+- Escape sequence types derive `Debug`.
+- Much larger test suite (a mock console for input/output and wrapper tests,
+  exact output tests for every escape sequence), about 96% line coverage of
+  the library on unix.
+
+### Known limitations
+
+- A lone Esc that arrives in its own read is reported immediately, so an
+  escape sequence split over reads (rare, very slow links) is seen as Esc
+  followed by its characters.  Esc and a key arriving in the same read (or
+  within 50ms when the Esc arrived together with the previous key) are
+  Alt + key, as with most terminal libraries.
+- Some sequences are ambiguous, e.g. `ESC [ 1 ; 5 R` is both Ctrl-F3 and a
+  cursor position report (row 1, column 5) and is reported as the key.
 
 ## 0.10.1 and earlier
 

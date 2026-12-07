@@ -236,8 +236,13 @@ fn read_line(conin: &mut impl Read) -> io::Result<Option<String>> {
         }
         match byte[0] {
             3 | 4 => return Ok(None),
+            // Backspace, remove the last (possibly multi-byte) char.
             0x7f => {
-                buf.pop();
+                while let Some(b) = buf.pop() {
+                    if b & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
             }
             b'\n' | b'\r' => break,
             c => buf.push(c),

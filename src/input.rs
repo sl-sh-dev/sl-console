@@ -128,16 +128,19 @@ pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
     }
 
     let option_iter = &mut second.into_iter();
-    let result = {
+    let (event, raw, pushback) = {
         let mut iter = option_iter.map(Ok).chain(SequenceBytes { source });
         parse_event(first, &mut iter)
     };
-    // If the option_iter wasn't consumed, keep the byte for later.
-    *leftover = option_iter.next();
-    Some(result)
+    // If the option_iter wasn't consumed, keep the byte for later.  A pushed
+    // back byte was read after it (so they can not both be set).
+    *leftover = option_iter.next().or(pushback);
+    Some(Ok((event, raw)))
 }
 
-fn parse_event<I>(item: u8, iter: &mut I) -> io::Result<(Event, Vec<u8>)>
+/// Parse an event, returns the event, its raw bytes and a byte that was read
+/// but belongs to the next event (if any).
+fn parse_event<I>(item: u8, iter: &mut I) -> (Event, Vec<u8>, Option<u8>)
 where
     I: Iterator<Item = io::Result<u8>>,
 {
@@ -147,10 +150,13 @@ where
             buf.push(byte);
         }
     });
-    // event::parse_event reports bad or incomplete input (including an
-    // iterator error mid sequence) as Event::Unsupported (or Esc).
-    let event = event::parse_event(item, &mut iter);
-    event.map(|e| (e, buf))
+    // Bad or incomplete input (including an iterator error mid sequence) is
+    // reported as Event::Unsupported (or Esc).
+    let (event, pushback) = event::parse_event_pushback(item, &mut iter);
+    if pushback.is_some() {
+        buf.pop();
+    }
+    (event, buf, pushback)
 }
 
 /// Extension to `ConsoleRead` trait.
@@ -324,35 +330,16 @@ impl<W: ConsoleWrite> ConsoleWrite for MouseTerminal<W> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::{Input, MockConsole};
     use event::{Event, Key, KeyCode, KeyMod, MouseButton, MouseEvent};
-    use std::cell::RefCell;
 
-    thread_local!(static LEFTOVER: RefCell<Option<u8>> = const { RefCell::new(None) });
-
-    impl ConsoleRead for &[u8] {
-        fn get_event_and_raw(
-            &mut self,
-            timeout: Option<Duration>,
-        ) -> Option<io::Result<(Event, Vec<u8>)>> {
-            LEFTOVER.with(|leftover| event_and_raw(self, timeout, &mut leftover.borrow_mut()))
-        }
-
-        fn poll(&mut self, _timeout: Option<Duration>) -> bool {
-            !self.is_empty()
-        }
-
-        fn read_timeout(
-            &mut self,
-            buf: &mut [u8],
-            _timeout: Option<Duration>,
-        ) -> io::Result<usize> {
-            io::Read::read(self, buf)
-        }
+    fn bytes(b: &[u8]) -> MockConsole {
+        MockConsole::with_bytes(b)
     }
 
     #[test]
     fn test_keys() {
-        let mut i = b"\x1Bayo\x7F\x1B[D".keys();
+        let mut i = bytes(b"\x1Bayo\x7F\x1B[D").keys();
 
         assert_eq!(
             i.next().unwrap().unwrap(),
@@ -367,9 +354,11 @@ mod test {
 
     #[test]
     fn test_events() {
-        let mut i = b"\x1B[\x00bc\x7F\x1B[D\
-                    \x1B[M\x60\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb"
-            .events();
+        let mut i = bytes(
+            b"\x1B[\x00bc\x7F\x1B[D\
+                    \x1B[M\x60\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb",
+        )
+        .events();
 
         assert_eq!(
             i.next().unwrap().unwrap(),
@@ -424,7 +413,7 @@ mod test {
                     \x1B[M\x60\x22\x24\x1B[<0;2;4;M\x1B[32;2;4M\x1B[<0;2;4;m\x1B[35;2;4Mb";
         let mut output = Vec::<u8>::new();
         {
-            let mut i = input
+            let mut i = bytes(input)
                 .events_and_raw()
                 .map(|res| res.unwrap())
                 .inspect(|(_, raw)| {
@@ -463,14 +452,16 @@ mod test {
 
     #[test]
     fn test_function_keys() {
-        let mut st = b"\x1BOP\x1BOQ\x1BOR\x1BOS".keys();
+        let mut st = bytes(b"\x1BOP\x1BOQ\x1BOR\x1BOS").keys();
         for i in 1..5 {
             assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::F(i)));
         }
 
-        let mut st = b"\x1B[11~\x1B[12~\x1B[13~\x1B[14~\x1B[15~\
-        \x1B[17~\x1B[18~\x1B[19~\x1B[20~\x1B[21~\x1B[23~\x1B[24~"
-            .keys();
+        let mut st = bytes(
+            b"\x1B[11~\x1B[12~\x1B[13~\x1B[14~\x1B[15~\
+        \x1B[17~\x1B[18~\x1B[19~\x1B[20~\x1B[21~\x1B[23~\x1B[24~",
+        )
+        .keys();
         for i in 1..13 {
             assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::F(i)));
         }
@@ -478,7 +469,7 @@ mod test {
 
     #[test]
     fn test_special_keys() {
-        let mut st = b"\x1B[2~\x1B[H\x1B[7~\x1B[5~\x1B[3~\x1B[F\x1B[8~\x1B[6~".keys();
+        let mut st = bytes(b"\x1B[2~\x1B[H\x1B[7~\x1B[5~\x1B[3~\x1B[F\x1B[8~\x1B[6~").keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Insert));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Home));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Home));
@@ -495,7 +486,7 @@ mod test {
         // The Esc ends up as the leftover byte from the two byte read, it
         // must still be an Esc (it used to be lost or merged with the next
         // key).
-        let mut st = b"x\x1B".keys();
+        let mut st = bytes(b"x\x1B").keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('x')));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
         assert!(st.next().is_none());
@@ -504,12 +495,12 @@ mod test {
     #[test]
     fn test_repeated_esc() {
         // Held down (or quickly repeated) Esc is several Escs, not Alt-Esc.
-        let mut st = b"\x1B\x1B".keys();
+        let mut st = bytes(b"\x1B\x1B").keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
         assert!(st.next().is_none());
 
-        let mut st = b"x\x1B\x1B\x1B\x1B[A".keys();
+        let mut st = bytes(b"x\x1B\x1B\x1B\x1B[A").keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('x')));
         for _ in 0..3 {
             assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
@@ -520,7 +511,7 @@ mod test {
 
     #[test]
     fn test_utf8_chars() {
-        let mut st = "é€😀a".as_bytes().keys();
+        let mut st = bytes("é€😀a".as_bytes()).keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('é')));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('€')));
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Char('😀')));
@@ -530,8 +521,286 @@ mod test {
 
     #[test]
     fn test_esc_key() {
-        let mut st = b"\x1B".keys();
+        let mut st = bytes(b"\x1B").keys();
         assert_eq!(st.next().unwrap().unwrap(), Key::new(KeyCode::Esc));
         assert!(st.next().is_none());
+    }
+
+    fn key(code: KeyCode) -> Key {
+        Key::new(code)
+    }
+
+    fn next_key(con: &mut MockConsole) -> Key {
+        match con.get_event_timeout(Duration::from_millis(1)) {
+            Some(Ok(Event::Key(key))) => key,
+            ev => panic!("expected a key, got {ev:?}"),
+        }
+    }
+
+    fn assert_would_block<T: std::fmt::Debug>(res: Option<io::Result<T>>) {
+        match res {
+            Some(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock),
+            res => panic!("expected WouldBlock, got {res:?}"),
+        }
+    }
+
+    #[test]
+    fn test_get_event_api() {
+        let mut con = MockConsole::with_input([
+            Input::Data(b"a".to_vec()),
+            Input::WouldBlock,
+            Input::Data(b"\x1B[<0;3;4M".to_vec()),
+        ]);
+        let timeout = Duration::from_millis(7);
+        assert_eq!(
+            con.get_event_timeout(timeout).unwrap().unwrap(),
+            Event::Key(key(KeyCode::Char('a')))
+        );
+        // The caller's timeout is used for the first read.
+        assert_eq!(con.state.borrow().timeouts[0], Some(timeout));
+        assert_would_block(con.get_event_timeout(timeout));
+        assert_eq!(
+            con.get_event().unwrap().unwrap(),
+            Event::Mouse(MouseEvent::Press(MouseButton::Left, 3, 4))
+        );
+        // Blocking reads pass no timeout.
+        assert_eq!(con.state.borrow().timeouts[2], None);
+        // EOF
+        assert!(con.get_event().is_none());
+        assert!(con.get_event_timeout(timeout).is_none());
+    }
+
+    #[test]
+    fn test_get_key() {
+        // Non-key events are skipped.
+        let mut con = bytes(b"\x1B[<0;3;4M\x1B[200~z");
+        assert_eq!(con.get_key().unwrap().unwrap(), key(KeyCode::Char('z')));
+        assert!(con.get_key().is_none());
+
+        // Errors are returned.
+        let mut con = MockConsole::with_input([Input::Error(io::ErrorKind::BrokenPipe)]);
+        let err = con.get_key().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(con.get_key().is_none());
+    }
+
+    #[test]
+    fn test_iterators_report_errors() {
+        let con = MockConsole::with_input([
+            Input::Data(b"a".to_vec()),
+            Input::Error(io::ErrorKind::Other),
+            Input::Data(b"b".to_vec()),
+        ]);
+        let events: Vec<_> = con.events().collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            *events[0].as_ref().unwrap(),
+            Event::Key(key(KeyCode::Char('a')))
+        );
+        assert_eq!(events[1].as_ref().unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(
+            *events[2].as_ref().unwrap(),
+            Event::Key(key(KeyCode::Char('b')))
+        );
+
+        let con = MockConsole::with_input([
+            Input::Error(io::ErrorKind::Other),
+            Input::Data(b"\x1B[A".to_vec()),
+        ]);
+        let raw: Vec<_> = con.events_and_raw().collect();
+        assert!(raw[0].is_err());
+        assert_eq!(
+            *raw[1].as_ref().unwrap(),
+            (Event::Key(key(KeyCode::Up)), b"\x1B[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_sequence_split_across_reads() {
+        // The rest of a sequence is read with the sequence timeout.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"\x1B[".to_vec()),
+            Input::Data(b"1;5".to_vec()),
+            Input::Data(b"A".to_vec()),
+        ]);
+        assert_eq!(next_key(&mut con), Key::new_mod(KeyCode::Up, KeyMod::Ctrl));
+        let timeouts = con.state.borrow().timeouts.clone();
+        assert!(timeouts[1..].iter().all(|t| *t == Some(SEQUENCE_TIMEOUT)));
+
+        // Leftover Esc followed by the rest of a sequence in a later read.
+        let mut con =
+            MockConsole::with_input([Input::Data(b"a\x1B".to_vec()), Input::Data(b"[B".to_vec())]);
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('a')));
+        assert_eq!(next_key(&mut con), key(KeyCode::Down));
+
+        // UTF-8 char split over reads.
+        let mut con = MockConsole::with_input([
+            Input::Data(vec![0xE2]),
+            Input::Data(vec![0x82]),
+            Input::Data(vec![0xAC]),
+        ]);
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('€')));
+    }
+
+    #[test]
+    fn test_sequence_timeout() {
+        // Nothing follows ESC [ in time, it is Alt-[ and the next byte is a
+        // new key.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"\x1B[".to_vec()),
+            Input::WouldBlock,
+            Input::Data(b"A".to_vec()),
+        ]);
+        assert_eq!(
+            next_key(&mut con),
+            Key::new_mod(KeyCode::Char('['), KeyMod::Alt)
+        );
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('A')));
+
+        let mut con = MockConsole::with_input([Input::Data(b"\x1BO".to_vec()), Input::WouldBlock]);
+        assert_eq!(
+            next_key(&mut con),
+            Key::new_mod(KeyCode::Char('O'), KeyMod::Alt)
+        );
+
+        // A leftover Esc with nothing after it is Esc (it used to be merged
+        // with the next key press, Alt-j here).
+        let mut con = MockConsole::with_input([
+            Input::Data(b"x\x1B".to_vec()),
+            Input::WouldBlock,
+            Input::Data(b"j".to_vec()),
+        ]);
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('x')));
+        assert_eq!(next_key(&mut con), key(KeyCode::Esc));
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('j')));
+
+        // Leftover Esc then another Esc in a later read.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"x\x1B".to_vec()),
+            Input::Data(b"\x1B".to_vec()),
+        ]);
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('x')));
+        assert_eq!(next_key(&mut con), key(KeyCode::Esc));
+        assert_eq!(next_key(&mut con), key(KeyCode::Esc));
+        assert!(con.get_event().is_none());
+
+        // A truncated sequence is unsupported (with its raw bytes).
+        let mut con =
+            MockConsole::with_input([Input::Data(b"\x1B[1;5".to_vec()), Input::WouldBlock]);
+        assert_eq!(
+            con.get_event_and_raw(None).unwrap().unwrap(),
+            (
+                Event::Unsupported(b"\x1B[1;5".to_vec()),
+                b"\x1B[1;5".to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn test_sequence_read_errors() {
+        // Interrupted reads are retried.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"\x1B[".to_vec()),
+            Input::Interrupted,
+            Input::Data(b"B".to_vec()),
+        ]);
+        assert_eq!(next_key(&mut con), key(KeyCode::Down));
+
+        // An error mid sequence makes it unsupported.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"\x1B[1".to_vec()),
+            Input::Error(io::ErrorKind::Other),
+        ]);
+        assert_eq!(
+            con.get_event().unwrap().unwrap(),
+            Event::Unsupported(b"\x1B[1".to_vec())
+        );
+
+        // An error on the first read is returned.
+        let mut con = MockConsole::with_input([Input::Error(io::ErrorKind::TimedOut)]);
+        assert_eq!(
+            con.get_event().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn test_pushback() {
+        // A truncated sequence followed by another one does not swallow it.
+        let mut con = bytes(b"\x1B[1;5\x1B[A");
+        assert_eq!(
+            con.get_event_and_raw(None).unwrap().unwrap(),
+            (
+                Event::Unsupported(b"\x1B[1;5".to_vec()),
+                b"\x1B[1;5".to_vec()
+            )
+        );
+        assert_eq!(next_key(&mut con), key(KeyCode::Up));
+        // Bad UTF-8 does not eat the next char.
+        let mut con = bytes(b"\xC3a");
+        assert_eq!(
+            con.get_event().unwrap().unwrap(),
+            Event::Unsupported(vec![0xC3])
+        );
+        assert_eq!(next_key(&mut con), key(KeyCode::Char('a')));
+        // A truncated sequence then Ctrl-A.
+        let mut con = bytes(b"\x1B[2\x01");
+        assert!(matches!(
+            con.get_event().unwrap().unwrap(),
+            Event::Unsupported(_)
+        ));
+        assert_eq!(
+            next_key(&mut con),
+            Key::new_mod(KeyCode::Char('a'), KeyMod::Ctrl)
+        );
+        assert!(con.get_event().is_none());
+    }
+
+    #[test]
+    fn test_cursor_report_not_a_key() {
+        let mut con = bytes(b"\x1B[24;1Rx");
+        assert_eq!(con.get_key().unwrap().unwrap(), key(KeyCode::Char('x')));
+    }
+
+    #[test]
+    fn test_mouse_ext() {
+        let mut con = MockConsole::new();
+        con.mouse_on().unwrap();
+        assert_eq!(con.output_str(), ENTER_MOUSE_SEQUENCE);
+        con.mouse_off().unwrap();
+        assert_eq!(
+            con.output_str(),
+            format!("{ENTER_MOUSE_SEQUENCE}{EXIT_MOUSE_SEQUENCE}")
+        );
+        assert_eq!(
+            ENTER_MOUSE_SEQUENCE,
+            "\x1B[?1000h\x1B[?1002h\x1B[?1015h\x1B[?1006h"
+        );
+        assert_eq!(
+            EXIT_MOUSE_SEQUENCE,
+            "\x1B[?1006l\x1B[?1015l\x1B[?1002l\x1B[?1000l"
+        );
+    }
+
+    #[test]
+    fn test_mouse_terminal() {
+        let con = MockConsole::new();
+        {
+            let mut term = MouseTerminal::from(con.clone());
+            assert_eq!(con.output_str(), ENTER_MOUSE_SEQUENCE);
+            write!(term, "hi").unwrap();
+            term.flush().unwrap();
+            assert!(!term.set_raw_mode(true).unwrap());
+            assert!(term.is_raw_mode());
+            // Deref to the wrapped console.
+            assert!(term.state.borrow().raw);
+            ops::DerefMut::deref_mut(&mut term).write_all(b"!").unwrap();
+        }
+        assert_eq!(
+            con.output_str(),
+            format!("{ENTER_MOUSE_SEQUENCE}hi!{EXIT_MOUSE_SEQUENCE}")
+        );
+        // One explicit flush and one on drop.
+        assert_eq!(con.state.borrow().flushes, 2);
     }
 }

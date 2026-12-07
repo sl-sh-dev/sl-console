@@ -342,13 +342,27 @@ impl ConsoleRead for ConsoleIn {
             return Ok(1);
         }
         if let Some(timeout) = timeout {
-            if self.poll(Some(timeout)) {
-                self.syscon.read(buf)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Timed out on console read.",
-                ))
+            // A timeout too large for an Instant is effectively forever.
+            let deadline = std::time::Instant::now().checked_add(timeout);
+            loop {
+                let remaining = deadline.map_or(timeout, |d| {
+                    d.saturating_duration_since(std::time::Instant::now())
+                });
+                if !self.syscon.poll_timeout(remaining) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Timed out on console read.",
+                    ));
+                }
+                match self.syscon.read(buf) {
+                    // Ready but nothing to read (spurious wakeup), keep
+                    // waiting for the rest of the timeout.
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock && !remaining.is_zero() => {
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    res => return res,
+                }
             }
         } else {
             self.syscon.read_block(buf)
@@ -542,5 +556,131 @@ mod test {
                 panic!("Should have returned WouldBlock!");
             }
         }
+    }
+
+    // Note on locking in these tests: they run in parallel threads, always
+    // lock conin before conout (like set_raw_mode does) to avoid deadlocks.
+
+    #[test]
+    fn test_init_and_handles() {
+        con_init().unwrap();
+        // Safe to call more than once.
+        con_init().unwrap();
+        let conin = conin_r().unwrap();
+        let conout = conout_r().unwrap();
+        // Reentrant locks.
+        let lock1 = conin.lock();
+        let lock2 = conin.lock();
+        assert!(conin.try_lock().is_some());
+        let out_lock = conout.lock();
+        assert!(conout.try_lock().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(conin.as_raw_fd(), lock1.as_raw_fd());
+            assert_eq!(conout.as_raw_fd(), out_lock.as_raw_fd());
+            assert!(crate::is_tty(&conin));
+            assert!(crate::is_tty(&conout));
+            assert!(crate::is_tty(&out_lock));
+        }
+        drop((lock1, lock2, out_lock));
+    }
+
+    #[test]
+    fn test_conout_write() {
+        let mut conout = conout();
+        assert_eq!(conout.write(b"").unwrap(), 0);
+        conout.flush().unwrap();
+        let mut lock = conout.lock();
+        lock.write_all(b"").unwrap();
+        lock.flush().unwrap();
+    }
+
+    #[test]
+    fn test_leftover_byte() {
+        let conin = conin();
+        let mut lock = conin.lock();
+        let mut buf = [0_u8; 4];
+        // A leftover byte from event parsing is returned first.
+        lock.inner.borrow_mut().leftover = Some(b'z');
+        assert!(lock.poll(Some(Duration::ZERO)));
+        assert!(lock.poll(None));
+        assert_eq!(
+            lock.read_timeout(&mut buf, Some(Duration::ZERO)).unwrap(),
+            1
+        );
+        assert_eq!(buf[0], b'z');
+        lock.inner.borrow_mut().leftover = Some(b'y');
+        // Blocking read, returns the leftover without waiting.
+        assert_eq!(lock.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'y');
+        assert!(lock.inner.borrow().leftover.is_none());
+        // Through the unlocked handle (relocks, reentrant).
+        lock.inner.borrow_mut().leftover = Some(b'w');
+        assert_eq!(conin_r().unwrap().read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'w');
+        // Empty buffer does not consume a leftover.
+        lock.inner.borrow_mut().leftover = Some(b'x');
+        assert_eq!(lock.read_timeout(&mut [], None).unwrap(), 0);
+        assert_eq!(lock.inner.borrow_mut().leftover.take(), Some(b'x'));
+    }
+
+    #[test]
+    fn test_read_timeout() {
+        let mut conin = conin();
+        let mut buf = [0_u8; 16];
+        let start = std::time::Instant::now();
+        // Ok means input or EOF (CI ttys can be odd), either way it returned.
+        if let Err(err) = conin.read_timeout(&mut buf, Some(Duration::from_millis(20))) {
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // Poll with a timeout returns.
+        let _ = conin.poll(Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_set_raw_mode() {
+        let _conin = conin().lock();
+        let mut conout = conout().lock();
+        let start = conout.is_raw_mode();
+        assert_eq!(conout.set_raw_mode(true).unwrap(), start);
+        assert!(conout.is_raw_mode());
+        // Same state through another handle.
+        assert!(conout_r().unwrap().is_raw_mode());
+        // No change.
+        assert!(conout.set_raw_mode(true).unwrap());
+        assert!(conout.set_raw_mode(false).unwrap());
+        assert!(!conout.is_raw_mode());
+        // Through the unlocked handle.
+        let mut handle = conout_r().unwrap();
+        assert!(!handle.set_raw_mode(true).unwrap());
+        assert!(handle.set_raw_mode(false).unwrap());
+        conout.set_raw_mode(start).unwrap();
+    }
+
+    #[test]
+    fn test_set_raw_mode_would_block() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            let _lock = conin().lock();
+            locked_tx.send(()).unwrap();
+            let _ = done_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        {
+            let mut conout = conout().lock();
+            let mode = conout.is_raw_mode();
+            // Conin is locked by another thread so this can not proceed.
+            let err = conout.set_raw_mode(!mode).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(conout.is_raw_mode(), mode);
+        }
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

@@ -227,3 +227,65 @@ impl<C: Color> fmt::Display for Bg<C> {
         self.0.write_bg(f)
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_named_colors() {
+        assert_eq!(Fg(Red).to_string(), "\x1B[38;5;1m");
+        assert_eq!(Bg(Red).to_string(), "\x1B[48;5;1m");
+        assert_eq!(Black.fg_str(), "\x1B[38;5;0m");
+        assert_eq!(LightWhite.fg_str(), "\x1B[38;5;15m");
+        assert_eq!(LightWhite.bg_str(), "\x1B[48;5;15m");
+        let all: [(&dyn Color, u8); 16] = [
+            (&Black, 0),
+            (&Red, 1),
+            (&Green, 2),
+            (&Yellow, 3),
+            (&Blue, 4),
+            (&Magenta, 5),
+            (&Cyan, 6),
+            (&White, 7),
+            (&LightBlack, 8),
+            (&LightRed, 9),
+            (&LightGreen, 10),
+            (&LightYellow, 11),
+            (&LightBlue, 12),
+            (&LightMagenta, 13),
+            (&LightCyan, 14),
+            (&LightWhite, 15),
+        ];
+        for (color, n) in all {
+            // Also exercises the &dyn Color impl.
+            assert_eq!(Fg(color).to_string(), format!("\x1B[38;5;{n}m"));
+            assert_eq!(Bg(color).to_string(), format!("\x1B[48;5;{n}m"));
+        }
+    }
+
+    #[test]
+    fn test_ansi_value() {
+        assert_eq!(Fg(AnsiValue(200)).to_string(), "\x1B[38;5;200m");
+        assert_eq!(Bg(AnsiValue(0)).to_string(), "\x1B[48;5;0m");
+        assert_eq!(AnsiValue(255).fg_string(), "\x1B[38;5;255m");
+        assert_eq!(AnsiValue(7).bg_string(), "\x1B[48;5;7m");
+        assert_eq!(AnsiValue::rgb(0, 0, 0).0, 16);
+        assert_eq!(AnsiValue::rgb(1, 2, 3).0, 67);
+        assert_eq!(AnsiValue::rgb(5, 5, 5).0, 231);
+        assert_eq!(AnsiValue::grayscale(0).0, 232);
+        assert_eq!(AnsiValue::grayscale(23).0, 255);
+    }
+
+    #[test]
+    fn test_rgb_and_reset() {
+        assert_eq!(Fg(Rgb(1, 2, 3)).to_string(), "\x1B[38;2;1;2;3m");
+        assert_eq!(Bg(Rgb(255, 0, 128)).to_string(), "\x1B[48;2;255;0;128m");
+        assert_eq!(Rgb(10, 20, 30).fg_string(), "\x1B[38;2;10;20;30m");
+        assert_eq!(Rgb(10, 20, 30).bg_string(), "\x1B[48;2;10;20;30m");
+        assert_eq!(Fg(Reset).to_string(), "\x1B[39m");
+        assert_eq!(Bg(Reset).to_string(), "\x1B[49m");
+        assert_eq!(Reset.fg_str(), "\x1B[39m");
+        assert_eq!(Reset.bg_str(), "\x1B[49m");
+    }
+}

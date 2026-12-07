@@ -171,6 +171,7 @@ impl<W: ConsoleWrite> RawTerminal<W> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::MockConsole;
     use std::io::Write;
 
     #[test]
@@ -178,9 +179,61 @@ mod test {
         // Need this lock because tests are multi-threaded.
         let _conin = conin().lock();
         let mut out = conout().into_raw_mode().unwrap();
+        assert!(out.is_raw_mode());
 
         out.write_all(b"this is a test, muahhahahah\r\n").unwrap();
 
         drop(out);
+        assert!(!conout().is_raw_mode());
+    }
+
+    #[test]
+    fn test_raw_mode_on_off() {
+        let mut con = MockConsole::new();
+        con.raw_mode_on().unwrap();
+        assert!(con.is_raw_mode());
+        con.raw_mode_on().unwrap();
+        assert!(con.is_raw_mode());
+        con.raw_mode_off().unwrap();
+        assert!(!con.is_raw_mode());
+    }
+
+    #[test]
+    fn test_raw_terminal_restores() {
+        let con = MockConsole::new();
+        {
+            let mut raw = con.clone().into_raw_mode().unwrap();
+            assert!(con.is_raw_mode());
+            raw.suspend_raw_mode().unwrap();
+            assert!(!raw.is_raw_mode());
+            raw.activate_raw_mode().unwrap();
+            assert!(raw.is_raw_mode());
+            assert!(raw.set_raw_mode(false).unwrap());
+            raw.set_raw_mode(true).unwrap();
+            write!(raw, "x").unwrap();
+            raw.flush().unwrap();
+            assert!(raw.state.borrow().raw);
+            ops::DerefMut::deref_mut(&mut raw).write_all(b"y").unwrap();
+        }
+        // Restored to the previous (not raw) mode.
+        assert!(!con.is_raw_mode());
+        assert_eq!(con.output_str(), "xy");
+        assert_eq!(con.state.borrow().flushes, 1);
+
+        // Already raw stays raw.
+        con.state.borrow_mut().raw = true;
+        drop(con.clone().into_raw_mode().unwrap());
+        assert!(con.is_raw_mode());
+    }
+
+    #[test]
+    fn test_raw_mode_errors() {
+        let con = MockConsole::new();
+        con.state.borrow_mut().raw_error = Some(io::ErrorKind::WouldBlock);
+        let err = con.clone().into_raw_mode().err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let mut con2 = con.clone();
+        assert!(con2.raw_mode_on().is_err());
+        assert!(con2.raw_mode_off().is_err());
     }
 }

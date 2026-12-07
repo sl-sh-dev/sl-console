@@ -66,6 +66,6 @@ jobs:
         components: clippy
     - name: Clippy
       run: cargo clippy --all-targets
-    # No console on the runner, only run the input parsing tests.
+    # No console on the runner, run the tests that do not need one.
     - name: Run tests
-      run: cargo test --verbose --lib -- event:: input::
+      run: cargo test --verbose --lib -- event:: input:: sys::console:: color:: style:: clear:: scroll:: screen:: cursor::test::test_ raw::test::test_raw_

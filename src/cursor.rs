@@ -59,7 +59,7 @@ derive_csi_sequence!("Change the cursor style to steady bar", SteadyBar, "\x36 q
 ///     print!("{}{}Stuff", sl_console::clear::All, sl_console::cursor::Goto(5, 3));
 /// }
 /// ```
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Goto(pub u16, pub u16);
 
 impl From<Goto> for String {
@@ -82,7 +82,7 @@ impl fmt::Display for Goto {
 }
 
 /// Move cursor left.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Left(pub u16);
 
 impl From<Left> for String {
@@ -98,7 +98,7 @@ impl fmt::Display for Left {
 }
 
 /// Move cursor right.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Right(pub u16);
 
 impl From<Right> for String {
@@ -114,7 +114,7 @@ impl fmt::Display for Right {
 }
 
 /// Move cursor up.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Up(pub u16);
 
 impl From<Up> for String {
@@ -130,7 +130,7 @@ impl fmt::Display for Up {
 }
 
 /// Move cursor down.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Down(pub u16);
 
 impl From<Down> for String {
@@ -162,8 +162,6 @@ pub fn goto(x: u16, y: u16) -> io::Result<()> {
 /// reply is line buffered and echoed).  Input that arrives before the reply
 /// (keys typed ahead) will be discarded.  Times out after 100ms.
 pub fn cursor_pos() -> io::Result<(u16, u16)> {
-    let delimiter = b'R';
-
     {
         let mut conout = conout_r()?.lock();
         // Where is the cursor?
@@ -173,16 +171,30 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
     }
 
     let mut conin = conin_r()?.lock();
+    read_cursor_pos(&mut conin, Duration::from_millis(CONTROL_SEQUENCE_TIMEOUT))
+}
+
+/// Read and parse the reply to a cursor position request.
+fn read_cursor_pos<R: ConsoleRead + ?Sized>(
+    conin: &mut R,
+    timeout: Duration,
+) -> io::Result<(u16, u16)> {
     let mut buf: [u8; 1] = [0];
     let mut read_chars = Vec::new();
 
-    let timeout = Duration::from_millis(CONTROL_SEQUENCE_TIMEOUT);
     let now = Instant::now();
-    while buf[0] != delimiter && now.elapsed() < timeout {
+    // Read until a complete reply has been read (typed ahead input, which
+    // may include an 'R', is skipped).
+    while now.elapsed() < timeout {
         // saturating_sub, elapsed may have passed timeout since the loop check.
         match conin.read_timeout(&mut buf, Some(timeout.saturating_sub(now.elapsed()))) {
             Ok(1) => {
                 read_chars.push(buf[0]);
+                if buf[0] == b'R'
+                    && let Some(pos) = parse_cursor_pos(&read_chars)
+                {
+                    return Ok(pos);
+                }
             }
             Ok(0) => {
                 return Err(io::Error::new(
@@ -200,26 +212,18 @@ pub fn cursor_pos() -> io::Result<(u16, u16)> {
         }
     }
 
-    if read_chars.pop().unwrap_or(b'\0') == delimiter && !read_chars.is_empty() {
-        // The answer will look like `ESC [ Cy ; Cx R`.
-        // The pop in the if removes and verifies the delimiter
-        if let Ok(read_str) = String::from_utf8(read_chars)
-            && let Some(beg) = read_str.rfind('[')
-        {
-            // rfind returns a byte index (there may be non-ASCII input before
-            // the reply).
-            let mut nums = read_str[beg + 1..].split(';');
-            if let (Some(cy), Some(cx)) = (nums.next(), nums.next())
-                && let (Ok(cy), Ok(cx)) = (cy.parse::<u16>(), cx.parse::<u16>())
-            {
-                return Ok((cx, cy));
-            }
-        }
-        return Err(Error::other(
-            "Failed to parse coords from chars read from console.",
-        ));
-    }
     Err(Error::other("Cursor position detection timed out."))
+}
+
+/// Parse the coordinates from a cursor position reply (`ESC [ Cy ; Cx R`) at
+/// the end of `reply`, which may be preceded by other input.  Returns (x, y).
+fn parse_cursor_pos(reply: &[u8]) -> Option<(u16, u16)> {
+    let reply = reply.strip_suffix(b"R")?;
+    // Work on bytes, other (possibly non-UTF-8) input may precede the reply.
+    let beg = reply.windows(2).rposition(|w| w == b"\x1B[")?;
+    let coords = std::str::from_utf8(&reply[beg + 2..]).ok()?;
+    let (cy, cx) = coords.split_once(';')?;
+    Some((cx.parse().ok()?, cy.parse().ok()?))
 }
 
 /// Hide the cursor for the lifetime of this struct.
@@ -281,5 +285,125 @@ impl<W: ConsoleWrite> ConsoleWrite for HideCursor<W> {
 
     fn is_raw_mode(&self) -> bool {
         self.output.is_raw_mode()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::test_util::{Input, MockConsole};
+
+    fn s<T: AsRef<str>>(t: T) -> String {
+        t.as_ref().to_string()
+    }
+
+    #[test]
+    fn test_sequences() {
+        assert_eq!(Hide.to_string(), "\x1B[?25l");
+        assert_eq!(Show.to_string(), "\x1B[?25h");
+        assert_eq!(Restore.to_string(), "\x1B[u");
+        assert_eq!(Save.to_string(), "\x1B[s");
+        assert_eq!(BlinkingBlock.to_string(), "\x1B[1 q");
+        assert_eq!(SteadyBlock.to_string(), "\x1B[2 q");
+        assert_eq!(BlinkingUnderline.to_string(), "\x1B[3 q");
+        assert_eq!(SteadyUnderline.to_string(), "\x1B[4 q");
+        assert_eq!(BlinkingBar.to_string(), "\x1B[5 q");
+        assert_eq!(SteadyBar.to_string(), "\x1B[6 q");
+        // AsRef impls from derive_csi_sequence!
+        assert_eq!(s(Hide), "\x1B[?25l");
+        let bytes: &[u8] = Show.as_ref();
+        assert_eq!(bytes, b"\x1B[?25h");
+    }
+
+    #[test]
+    fn test_movement() {
+        assert_eq!(Goto(5, 3).to_string(), "\x1B[3;5H");
+        assert_eq!(String::from(Goto(5, 3)), "\x1B[3;5H");
+        assert_eq!(Goto::default(), Goto(1, 1));
+        assert_eq!(
+            String::from(Goto(u16::MAX, 1)),
+            format!("\x1B[1;{}H", u16::MAX)
+        );
+        assert_eq!(Left(4).to_string(), "\x1B[4D");
+        assert_eq!(String::from(Left(4)), "\x1B[4D");
+        assert_eq!(Right(12).to_string(), "\x1B[12C");
+        assert_eq!(String::from(Right(12)), "\x1B[12C");
+        assert_eq!(Up(1).to_string(), "\x1B[1A");
+        assert_eq!(String::from(Up(1)), "\x1B[1A");
+        assert_eq!(Down(300).to_string(), "\x1B[300B");
+        assert_eq!(String::from(Down(300)), "\x1B[300B");
+    }
+
+    #[test]
+    fn test_parse_cursor_pos() {
+        assert_eq!(parse_cursor_pos(b"\x1B[12;5R"), Some((5, 12)));
+        assert_eq!(parse_cursor_pos(b"\x1B[1;1R"), Some((1, 1)));
+        // Typed ahead input before the reply (including non-ASCII and
+        // invalid UTF-8).
+        assert_eq!(parse_cursor_pos("é\x1B[12;5R".as_bytes()), Some((5, 12)));
+        assert_eq!(parse_cursor_pos(b"\xC3\x1B[12;5R"), Some((5, 12)));
+        assert_eq!(parse_cursor_pos(b"\x1B[A\x1B[2;3R"), Some((3, 2)));
+        // Not a reply.
+        assert_eq!(parse_cursor_pos(b"[12;5R"), None);
+        assert_eq!(parse_cursor_pos(b"\x1B[12;5RR"), None);
+        // Garbage
+        assert_eq!(parse_cursor_pos(b"R"), None);
+        assert_eq!(parse_cursor_pos(b"\x1B[12R"), None);
+        assert_eq!(parse_cursor_pos(b"\x1B[a;bR"), None);
+        assert_eq!(parse_cursor_pos(b"\x1B[12;5"), None);
+        assert_eq!(parse_cursor_pos(b"\x1B[99999;5R"), None);
+    }
+
+    #[test]
+    fn test_read_cursor_pos() {
+        let timeout = Duration::from_millis(100);
+        // Reply split over reads with timeouts and interrupts in between.
+        let mut con = MockConsole::with_input([
+            Input::Data(b"\x1B[".to_vec()),
+            Input::WouldBlock,
+            Input::Interrupted,
+            Input::Data(b"7;9R".to_vec()),
+            Input::Data(b"x".to_vec()),
+        ]);
+        assert_eq!(read_cursor_pos(&mut con, timeout).unwrap(), (9, 7));
+        // Stops reading at the R.
+        assert_eq!(con.state.borrow().input.len(), 1);
+
+        let mut con = MockConsole::with_bytes(b"\x1B[7;");
+        let err = read_cursor_pos(&mut con, timeout).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut con = MockConsole::with_input([Input::Error(io::ErrorKind::BrokenPipe)]);
+        let err = read_cursor_pos(&mut con, timeout).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Typed ahead R (and F3, ESC O R) do not end the reply.
+        let mut con = MockConsole::with_bytes(b"R\x1BOR\x1B[3;4R");
+        assert_eq!(read_cursor_pos(&mut con, timeout).unwrap(), (4, 3));
+
+        // Not a reply, keeps reading until EOF.
+        let mut con = MockConsole::with_bytes(b"\x1B[x;yR");
+        assert!(read_cursor_pos(&mut con, timeout).is_err());
+
+        // No reply before the timeout.
+        let mut con = MockConsole::with_input((0..10).map(|_| Input::WouldBlock));
+        let err = read_cursor_pos(&mut con, Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn test_hide_cursor() {
+        let con = MockConsole::new();
+        {
+            let mut hide = HideCursor::from(con.clone());
+            write!(hide, "x").unwrap();
+            hide.flush().unwrap();
+            assert!(!hide.set_raw_mode(true).unwrap());
+            assert!(hide.is_raw_mode());
+            assert!(hide.state.borrow().raw);
+            ops::DerefMut::deref_mut(&mut hide).write_all(b"y").unwrap();
+        }
+        assert_eq!(con.output_str(), "\x1B[?25lxy\x1B[?25h");
+        assert_eq!(con.state.borrow().flushes, 2);
     }
 }

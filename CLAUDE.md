@@ -29,9 +29,15 @@ In use downstream: **keep the public API stable** unless it is buggy.
 
 ## Commands
 
-- Tests need a tty (console tests open `/dev/tty`): `script -q /dev/null cargo test` on
-  macOS, `script -e -c "cargo test" /dev/null` on Linux. Parser tests alone:
-  `cargo test --lib -- event:: input::`.
+- Tests need a tty (console tests open `/dev/tty`): `script -q /dev/null cargo test
+  < /dev/null` on macOS (redirect stdin or script can fail when stdin is a socket), `script -e -c "cargo test" /dev/null` on Linux. Tests without a tty (what the
+  Windows CI job runs): see the filter list in `.github/workflows/rust.yml`.
+- `src/test_util.rs` (`#[cfg(test)]`) has `MockConsole`: scriptable input (`Input::Data`,
+  `WouldBlock`, `Interrupted`, `Error`), captured output, raw mode flag, shared via `Rc` so
+  wrappers can be inspected after moving it. Use it for anything not needing a real tty.
+- Real-tty tests (console.rs, raw.rs) run in parallel threads: lock conin before conout.
+- Coverage: `script -q /dev/null cargo llvm-cov --lib --summary-only` (cargo-llvm-cov).
+  Pipe test output through `tr -d '\r'` before grepping (raw mode test writes CRs).
 - Lint: `cargo fmt --check && cargo clippy --all-targets -- -D warnings`
 - Windows type-check from macOS/Linux: `cargo clippy --all-targets --target
   x86_64-pc-windows-msvc -- -D warnings` (needs `rustup target add x86_64-pc-windows-msvc`).

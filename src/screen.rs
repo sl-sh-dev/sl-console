@@ -26,6 +26,7 @@ use std::ops;
 use crate::console::ConsoleWrite;
 
 /// Switch to the main screen buffer of the terminal.
+#[derive(Debug, Copy, Clone)]
 pub struct ToMainScreen;
 
 impl fmt::Display for ToMainScreen {
@@ -35,6 +36,7 @@ impl fmt::Display for ToMainScreen {
 }
 
 /// Switch to the alternate screen buffer of the terminal.
+#[derive(Debug, Copy, Clone)]
 pub struct ToAlternateScreen;
 
 impl fmt::Display for ToAlternateScreen {
@@ -106,5 +108,32 @@ impl<W: ConsoleWrite> ConsoleWrite for AlternateScreen<W> {
 
     fn is_raw_mode(&self) -> bool {
         self.output.is_raw_mode()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::test_util::MockConsole;
+
+    #[test]
+    fn test_alternate_screen() {
+        assert_eq!(ToAlternateScreen.to_string(), "\x1B[?1049h");
+        assert_eq!(ToMainScreen.to_string(), "\x1B[?1049l");
+
+        let con = MockConsole::new();
+        {
+            let mut screen = AlternateScreen::from(con.clone());
+            write!(screen, "x").unwrap();
+            screen.flush().unwrap();
+            assert!(!screen.set_raw_mode(true).unwrap());
+            assert!(screen.is_raw_mode());
+            assert!(screen.state.borrow().raw);
+            ops::DerefMut::deref_mut(&mut screen)
+                .write_all(b"y")
+                .unwrap();
+        }
+        assert_eq!(con.output_str(), "\x1B[?1049hxy\x1B[?1049l");
+        assert_eq!(con.state.borrow().flushes, 2);
     }
 }

@@ -73,6 +73,9 @@ pub mod screen;
 pub mod scroll;
 pub mod style;
 
+#[cfg(test)]
+mod test_util;
+
 // Compile the README examples as doc tests to keep them up to date.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -85,5 +88,23 @@ mod test {
     #[test]
     fn test_size() {
         sys::size::terminal_size().unwrap();
+        #[cfg(unix)]
+        crate::terminal_size_pixels().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_tty() {
+        use std::fs::File;
+        use std::os::unix::io::FromRawFd;
+
+        let mut fds = [0; 2];
+        // SAFETY: fds is a valid array of two fds for pipe to fill in.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the fds were just created and are owned by the Files.
+        let (read, write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        assert!(!crate::is_tty(&read));
+        assert!(!crate::is_tty(&write));
+        assert!(crate::is_tty(&crate::conout()));
     }
 }

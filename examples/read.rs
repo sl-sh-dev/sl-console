@@ -15,8 +15,13 @@ fn read_line() -> io::Result<Option<String>> {
         match c {
             Err(e) => return Err(e),
             Ok(0) | Ok(3) | Ok(4) => return Ok(None),
+            // Backspace, remove the last (possibly multi-byte) char.
             Ok(0x7f) => {
-                buf.pop();
+                while let Some(b) = buf.pop() {
+                    if b & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
             }
             Ok(b'\n') | Ok(b'\r') => break,
             Ok(c) => buf.push(c),

@@ -107,6 +107,10 @@ impl SysConsoleIn {
     }
 }
 
+/// How often to check for input when the tty fd can not be used with select.
+#[cfg(target_vendor = "apple")]
+const POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Longest single wait passed to poll/select.  Longer timeouts are waited
 /// in slices (select rejects tv_sec > 1e8 and poll takes c_int milliseconds).
 const MAX_WAIT_SLICE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -159,11 +163,18 @@ fn wait_readable_once(fd: RawFd, timeout: Duration) -> io::Result<bool> {
 fn wait_readable_once(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     use libc::{fd_set, suseconds_t, time_t, timeval};
 
-    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+    if fd < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Console file descriptor is too large for select.",
+            "Invalid console file descriptor.",
         ));
+    }
+    if fd as usize >= libc::FD_SETSIZE {
+        // Can not select on this fd (and poll does not work on ttys here).
+        // Fall back to checking every POLL_FALLBACK_INTERVAL, report "maybe
+        // ready" and let the (non-blocking) read decide.
+        std::thread::sleep(timeout.min(POLL_FALLBACK_INTERVAL));
+        return Ok(true);
     }
     // SAFETY: fd_set is a plain C struct, zeroed is valid and FD_ZERO/FD_SET
     // are given a valid fd_set and an fd < FD_SETSIZE (checked above).
@@ -236,5 +247,49 @@ mod test {
         // Huge timeouts used to panic (Instant overflow).
         assert!(wait_readable(fd, Some(Duration::MAX)).unwrap());
         assert!(wait_readable(fd, None).unwrap());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn test_large_fd_fallback() {
+        const BIG_FD: i32 = 2000;
+        // Need a file limit above BIG_FD, skip if it can not be raised.
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: lim is a valid rlimit to fill in / read.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+            if lim.rlim_cur <= BIG_FD as libc::rlim_t {
+                lim.rlim_cur = (BIG_FD + 1) as libc::rlim_t;
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                    return;
+                }
+            }
+        }
+        let (read, mut write) = pipe();
+        // SAFETY: duplicating an open fd to an unused fd number we then own,
+        // making it non-blocking like the tty.
+        let tty = unsafe {
+            assert_eq!(libc::dup2(read.as_raw_fd(), BIG_FD), BIG_FD);
+            assert_eq!(libc::fcntl(BIG_FD, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            File::from_raw_fd(BIG_FD)
+        };
+        let mut con = SysConsoleIn { tty };
+        // No select possible, reports "maybe ready" after a short sleep
+        // (not a busy spin and not an error).
+        let start = Instant::now();
+        assert!(con.poll_timeout(Duration::from_millis(30)));
+        assert!(start.elapsed() >= POLL_FALLBACK_INTERVAL / 2);
+        let mut buf = [0_u8; 4];
+        assert_eq!(
+            con.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // A blocking read still works.
+        write.write_all(b"x").unwrap();
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'x');
     }
 }

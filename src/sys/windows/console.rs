@@ -3,13 +3,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, ReadConsoleW, SetConsoleMode,
 };
 
 use crate::sys::attr::result;
@@ -19,11 +19,55 @@ const RAW_MODE_IN_MASK: u32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PRO
 /// How long to wait for more input after an escape byte.
 const ESCAPE_WAIT: Duration = Duration::from_millis(3);
 
-/// Consecutive read errors before the reader thread gives up (EOF).
-const MAX_READ_ERRORS: u32 = 100;
+/// Pause after a read error (or empty read) so a persistent error does not
+/// spin.
+const READ_BACKOFF: Duration = Duration::from_millis(10);
 
-/// Pause after a read error so a persistent error does not spin.
-const READ_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+/// Bytes the reader thread can get ahead of the reads.
+const CHANNEL_SIZE: usize = 64 * 1024;
+
+/// Read console input as UTF-16 (ReadFile would return bytes in the console
+/// input code page which is usually not UTF-8).
+fn read_console(console: &File, buf: &mut [u16]) -> io::Result<usize> {
+    let mut read = 0_u32;
+    let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: console is an open console input handle, buf is valid for len
+    // u16s and read is a valid out pointer.
+    result(unsafe {
+        ReadConsoleW(
+            console.as_raw_handle(),
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut read,
+            std::ptr::null(),
+        )
+    })?;
+    Ok(read as usize)
+}
+
+/// Converts the console's UTF-16 to UTF-8.  A high surrogate at the end of a
+/// read is kept for the next one (a surrogate pair may be split over reads).
+#[derive(Debug, Default)]
+struct Utf16Decoder {
+    pending: Option<u16>,
+}
+
+impl Utf16Decoder {
+    fn decode(&mut self, units: &[u16], out: &mut Vec<u8>) {
+        let mut wide: Vec<u16> = self.pending.take().into_iter().collect();
+        wide.extend_from_slice(units);
+        if let Some(last) = wide.last()
+            && (0xD800..=0xDBFF).contains(last)
+        {
+            self.pending = wide.pop();
+        }
+        let mut utf8 = [0_u8; 4];
+        for ch in char::decode_utf16(wide) {
+            let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+    }
+}
 
 fn open_console(name: &str) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open(name)
@@ -48,31 +92,35 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
     set_console_mode(tty.as_raw_handle(), normal_mode)?;
 
     // The reader thread gets its own (duplicated) handle so SysConsoleIn's
-    // handle stays valid for console mode changes even if the thread exits.
-    let mut reader = tty.try_clone()?;
-    let (send, recv) = channel();
+    // handle stays valid for console mode changes.
+    let reader = tty.try_clone()?;
+    // Bounded so a reader thread that gets ahead (or a persistent error)
+    // can not use unbounded memory, it blocks until input is consumed.
+    let (send, recv) = sync_channel(CHANNEL_SIZE);
     thread::spawn(move || {
-        let mut buf = [0_u8; 1024];
-        let mut errors = 0;
+        let mut wide = [0_u16; 512];
+        let mut decoder = Utf16Decoder::default();
+        let mut bytes = Vec::new();
         loop {
-            let res = match reader.read(&mut buf) {
-                // EOF, dropping send will disconnect the channel.
-                Ok(0) => return,
+            let res = match read_console(&reader, &mut wide) {
+                // Nothing read (Ctrl-C or Ctrl-Z in cooked mode for instance),
+                // the console is still there so this is not EOF.
+                Ok(0) => {
+                    thread::sleep(READ_BACKOFF);
+                    continue;
+                }
                 Ok(n) => {
-                    errors = 0;
-                    buf[..n].iter().try_for_each(|b| send.send(Ok(*b)))
+                    bytes.clear();
+                    decoder.decode(&wide[..n], &mut bytes);
+                    bytes.iter().try_for_each(|b| send.send(Ok(*b)))
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     // Report the error and keep reading (errors such as an
-                    // aborted read on Ctrl-C can be transient) but give up
-                    // (EOF) if it keeps failing.
-                    errors += 1;
-                    if errors > MAX_READ_ERRORS {
-                        return;
-                    }
+                    // aborted read on Ctrl-C are transient), pause so a
+                    // persistent error does not spin.
                     let res = send.send(Err(e));
-                    thread::sleep(READ_ERROR_BACKOFF);
+                    thread::sleep(READ_BACKOFF);
                     res
                 }
             };
@@ -263,5 +311,145 @@ impl AsRawHandle for SysConsoleOut {
 impl AsRawHandle for SysConsoleIn {
     fn as_raw_handle(&self) -> RawHandle {
         self.tty.as_raw_handle()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel};
+
+    /// A SysConsoleIn fed by the returned sender (no real console needed).
+    fn console() -> (SysConsoleIn, Sender<io::Result<u8>>) {
+        let (send, recv) = channel();
+        let path = std::env::temp_dir().join(format!(
+            "sl-console-test-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let tty = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // std opens with FILE_SHARE_DELETE, removed when closed.
+        let _ = std::fs::remove_file(&path);
+        let con = SysConsoleIn {
+            recv,
+            peeked: None,
+            normal_mode: 0,
+            tty,
+        };
+        (con, send)
+    }
+
+    fn send_bytes(send: &Sender<io::Result<u8>>, bytes: &[u8]) {
+        for b in bytes {
+            send.send(Ok(*b)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_read_non_blocking() {
+        let (mut con, send) = console();
+        let mut buf = [0_u8; 4];
+        assert_eq!(con.read(&mut []).unwrap(), 0);
+        let err = con.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        send_bytes(&send, b"abcdef");
+        assert_eq!(con.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"abcd");
+        assert_eq!(con.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ef");
+        // A lone escape (waits briefly for more, then returns it).
+        send_bytes(&send, b"\x1B");
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], 0x1B);
+    }
+
+    #[test]
+    fn test_read_block() {
+        let (mut con, send) = console();
+        let mut buf = [0_u8; 4];
+        assert_eq!(con.read_block(&mut []).unwrap(), 0);
+        send_bytes(&send, b"\x1B[A");
+        assert_eq!(con.read_block(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"\x1B[A");
+        // Bytes before an error are returned, the error on the next read.
+        send_bytes(&send, b"a");
+        send.send(Err(io::Error::other("boom"))).unwrap();
+        send_bytes(&send, b"b");
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'a');
+        assert_eq!(
+            con.read_block(&mut buf).unwrap_err().to_string(),
+            "boom".to_string()
+        );
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'b');
+        // Blocks until data arrives.
+        let sender = send.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            send_bytes(&sender, b"z");
+        });
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'z');
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn test_poll() {
+        let (mut con, send) = console();
+        let mut buf = [0_u8; 4];
+        assert!(!con.poll_timeout(Duration::from_millis(1)));
+        send_bytes(&send, b"q");
+        assert!(con.poll_timeout(Duration::from_millis(1)));
+        // Polling again does not lose the peeked byte.
+        assert!(con.poll_timeout(Duration::ZERO));
+        con.poll();
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'q');
+        send_bytes(&send, b"p");
+        con.poll();
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'p');
+    }
+
+    #[test]
+    fn test_disconnected_is_eof() {
+        let (mut con, send) = console();
+        let mut buf = [0_u8; 4];
+        send_bytes(&send, b"x");
+        drop(send);
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
+        assert_eq!(con.read(&mut buf).unwrap(), 0);
+        assert_eq!(con.read_block(&mut buf).unwrap(), 0);
+        // Reports ready so the following read sees the EOF.
+        assert!(con.poll_timeout(Duration::from_millis(1)));
+        con.poll();
+        assert_eq!(con.read_block(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_utf16_decoder() {
+        let mut decoder = Utf16Decoder::default();
+        let mut out = Vec::new();
+        let wide: Vec<u16> = "a\u{1b}[Aé€😀".encode_utf16().collect();
+        decoder.decode(&wide, &mut out);
+        assert_eq!(out, "a\u{1b}[Aé€😀".as_bytes());
+        // Surrogate pair split over reads.
+        let pair: Vec<u16> = "😀".encode_utf16().collect();
+        out.clear();
+        decoder.decode(&pair[..1], &mut out);
+        assert!(out.is_empty());
+        decoder.decode(&pair[1..], &mut out);
+        assert_eq!(out, "😀".as_bytes());
+        // Lone low surrogate is replaced.
+        out.clear();
+        decoder.decode(&[0xDC00, b'x' as u16], &mut out);
+        assert_eq!(out, "\u{FFFD}x".as_bytes());
     }
 }

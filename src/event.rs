@@ -174,6 +174,24 @@ pub fn parse_event<I>(item: u8, iter: &mut I) -> io::Result<Event>
 where
     I: Iterator<Item = io::Result<u8>>,
 {
+    // Public API, keep any pushed back byte in the unsupported bytes.
+    Ok(match parse_event_pushback(item, iter) {
+        (Event::Unsupported(mut seq), Some(byte)) => {
+            seq.push(byte);
+            Event::Unsupported(seq)
+        }
+        (event, _) => event,
+    })
+}
+
+/// Like [`parse_event`] but if a byte read from `iter` ended an unsupported
+/// sequence without belonging to it (an Esc that starts the next sequence for
+/// instance) it is not included in the event but returned to be used for the
+/// next event.
+pub(crate) fn parse_event_pushback<I>(item: u8, iter: &mut I) -> (Event, Option<u8>)
+where
+    I: Iterator<Item = io::Result<u8>>,
+{
     let mut control_seq = vec![item];
     let result = {
         let mut iter = iter.inspect(|k| {
@@ -185,12 +203,37 @@ where
     };
 
     match result {
-        Ok(event) => Ok(event),
+        Ok(event) => (event, None),
         Err(error) => {
+            let pushback = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<Pushback>())
+                .map(|p| p.0);
+            if pushback.is_some() {
+                // The pushed back byte was the last one read.
+                control_seq.pop();
+            }
             log::debug!("Failed to parse event {control_seq:?}: {error}");
-            Ok(Event::Unsupported(control_seq))
+            (Event::Unsupported(control_seq), pushback)
         }
     }
+}
+
+/// Parse error payload: the last byte read is not part of the sequence and
+/// should be used for the next event.
+#[derive(Debug)]
+struct Pushback(u8);
+
+impl std::fmt::Display for Pushback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sequence interrupted by byte {:#04x}", self.0)
+    }
+}
+
+impl std::error::Error for Pushback {}
+
+fn pushback_error(byte: u8) -> Error {
+    Error::other(Pushback(byte))
 }
 
 /// Maximum length of CSI parameters we will accept (protects against
@@ -284,9 +327,13 @@ where
     match iter.next() {
         // Nothing followed so this is Alt-O.
         None | Some(Err(_)) => Ok(key_mod(KeyCode::Char('O'), KeyMod::Alt)),
-        Some(Ok(b'5')) => match iter.next() {
-            Some(Ok(val @ b'P'..=b'S')) => Ok(key_mod(KeyCode::F(1 + val - b'P'), KeyMod::Ctrl)),
-            _ => Err(parse_error("Unknown escape code after ESC O 5")),
+        // Modifier digit (ESC O 5 P is Ctrl-F1, ESC O 2 P Shift-F1 ...).
+        Some(Ok(m @ b'2'..=b'8')) => match iter.next() {
+            Some(Ok(c)) => match parse_other_special_key_code(c) {
+                Some(code) => key_with_mods(code, (m - b'0') as u32),
+                None => Err(parse_error("Unknown escape code after ESC O <mods>")),
+            },
+            _ => Err(parse_error("Incomplete escape code after ESC O <mods>")),
         },
         // F1-F4 and the cursor keys in application mode.
         Some(Ok(c)) => parse_other_special_key_code(c)
@@ -333,10 +380,15 @@ fn parse_other_special_key_code(code: u8) -> Option<KeyCode> {
 
 fn parse_libtickit_key_codes(code: u32) -> Option<KeyCode> {
     match code {
+        0 => Some(KeyCode::Null),
+        // Be consistent with the unmodified tab and enter keys.
+        9 => Some(KeyCode::Char('\t')),
+        13 => Some(KeyCode::Char('\n')),
         27 => Some(KeyCode::Esc),
         127 => Some(KeyCode::Backspace),
-        // Be consistent with the unmodified enter key.
-        13 => Some(KeyCode::Char('\n')),
+        // Other control chars are not keys, the private use area is used for
+        // functional keys by the kitty protocol (not supported).
+        1..=31 | 0x80..=0x9F | 0xE000..=0xF8FF => None,
         code => char::from_u32(code).map(KeyCode::Char),
     }
 }
@@ -437,6 +489,9 @@ where
             Some(Ok(b'$')) if rxvt_dollar && !params.contains(&b';') => {
                 return Ok((params, b'$'));
             }
+            // An Esc (or other control) cancels the sequence (ECMA-48), it
+            // is most likely the start of the next key/sequence.
+            Some(Ok(c @ 0x00..=0x1F)) => return Err(pushback_error(c)),
             Some(Ok(c)) if params.len() < MAX_CSI_PARAM_LEN => params.push(c),
             Some(Ok(_)) => return Err(parse_error("CSI sequence too long")),
             None | Some(Err(_)) => return Err(parse_error("Incomplete CSI sequence")),
@@ -444,16 +499,25 @@ where
     }
 }
 
-/// Split CSI parameters on ';' into numbers.  Empty parameters are skipped.
+/// Split CSI parameters on ';' into numbers.  Empty parameters get the
+/// default value of 1 (except a trailing one, some mouse encodings end with
+/// a ';').
 fn parse_csi_params(params: &[u8]) -> io::Result<Vec<u32>> {
     let params =
         str::from_utf8(params).map_err(|_| parse_error("Invalid CSI parameters (not UTF-8)"))?;
+    let params = params.strip_suffix(';').unwrap_or(params);
+    if params.is_empty() {
+        return Ok(Vec::new());
+    }
     params
         .split(';')
-        .filter(|p| !p.is_empty())
         .map(|p| {
-            p.parse::<u32>()
-                .map_err(|_| parse_error("Invalid CSI parameter (not a number)"))
+            if p.is_empty() {
+                Ok(1)
+            } else {
+                p.parse::<u32>()
+                    .map_err(|_| parse_error("Invalid CSI parameter (not a number)"))
+            }
         })
         .collect()
 }
@@ -489,7 +553,9 @@ fn parse_numbered_csi(nums: &[u32], fin: u8) -> io::Result<Event> {
             Ok(Event::Mouse(mouse_event(cb, cx, cy, false)?))
         }
         // Modified cursor keys, home/end, F1-F4: ESC [ 1 ; mods x
-        (fin, [_, mods]) => match parse_other_special_key_code(fin) {
+        // ESC [ row ; 1 R is a cursor position report not F3.
+        (b'R', [_, 1]) => Err(parse_error("Cursor position report")),
+        (fin, [1, mods]) => match parse_other_special_key_code(fin) {
             Some(key_code) => key_with_mods(key_code, *mods),
             None => Err(parse_error("Failed to parse csi code")),
         },
@@ -563,7 +629,9 @@ where
     let mut bytes = [c, 0, 0, 0];
     for byte in bytes.iter_mut().take(len).skip(1) {
         match iter.next() {
-            Some(Ok(next)) => *byte = next,
+            Some(Ok(next @ 0x80..=0xBF)) => *byte = next,
+            // Not a continuation byte, it starts the next char/key.
+            Some(Ok(next)) => return Err(pushback_error(next)),
             _ => return Err(parse_error("Input character is not valid UTF-8")),
         }
     }
@@ -1122,6 +1190,148 @@ mod test {
             parse_event(b'\x1B', &mut iter).unwrap(),
             Event::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn test_parse_invalid_sequences() {
+        // Unknown SS3 sequences.
+        assert_unsupported(b"O5X");
+        assert_unsupported(b"OX");
+        // Linux console F-key out of range.
+        assert_unsupported(b"[[X");
+        // SGR mouse with too few parameters or bad final byte.
+        assert_unsupported(b"[<1;2M");
+        assert_unsupported(b"[<0;1;2X");
+        // Mouse coordinates that do not fit in a u16.
+        assert_unsupported(b"[<0;70000;1M");
+        assert_unsupported(b"[32;1;70000M");
+        // rxvt mouse button below 32.
+        assert_unsupported(b"[10;5;5M");
+        // Unsupported mouse button (horizontal wheel).
+        assert_unsupported(b"[<66;1;1M");
+        // Invalid unicode codepoint.
+        assert_unsupported(b"[1114112u");
+        assert_unsupported(b"[55296;5u");
+        // Unknown final byte with modifiers.
+        assert_unsupported(b"[1;5X");
+        // Non-numeric parameter.
+        assert_unsupported(b"[1:2~");
+        // Not a CSI at all.
+        assert_unsupported(b"[\x7F");
+
+        // 8 bit CSI with nothing after it.
+        let mut iter = std::iter::empty();
+        assert_eq!(
+            parse_event(0x9B, &mut iter).unwrap(),
+            Event::Unsupported(vec![0x9B])
+        );
+        // Invalid 4 byte UTF-8, stops at the first non-continuation byte
+        // (the public API includes it in the unsupported bytes).
+        let mut iter = [0x28_u8, 0x8C, 0x28].into_iter().map(Ok);
+        assert_eq!(
+            parse_event(0xF0, &mut iter).unwrap(),
+            Event::Unsupported(vec![0xF0, 0x28])
+        );
+        assert_eq!(iter.next().unwrap().unwrap(), 0x8C);
+        // Bad continuation byte (overlong encoding).
+        let mut iter = [0x80_u8, 0x80, 0x80].into_iter().map(Ok);
+        assert_eq!(
+            parse_event(0xF0, &mut iter).unwrap(),
+            Event::Unsupported(vec![0xF0, 0x80, 0x80, 0x80])
+        );
+        // SS3 Z (seen on some terminals for shift-tab).
+        let mut iter = b"OZ".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event(b'\x1B', &mut iter).unwrap(),
+            Event::Key(Key::new(KeyCode::BackTab))
+        );
+    }
+
+    #[test]
+    fn test_parse_review_fixes() {
+        let mut map = HashMap::<_, _>::from_iter([
+            // SS3 with a modifier digit.
+            (
+                "O2P",
+                Event::Key(Key::new_mod(KeyCode::F(1), KeyMod::Shift)),
+            ),
+            ("O3Q", Event::Key(Key::new_mod(KeyCode::F(2), KeyMod::Alt))),
+            ("O5A", Event::Key(Key::new_mod(KeyCode::Up, KeyMod::Ctrl))),
+            ("O5S", Event::Key(Key::new_mod(KeyCode::F(4), KeyMod::Ctrl))),
+            // CSI u special codepoints.
+            ("[0u", Event::Key(Key::new(KeyCode::Null))),
+            (
+                "[9;5u",
+                Event::Key(Key::new_mod(KeyCode::Char('\t'), KeyMod::Ctrl)),
+            ),
+            // Empty parameters default to 1.
+            ("[;5A", Event::Key(Key::new_mod(KeyCode::Up, KeyMod::Ctrl))),
+            (
+                "[;5~",
+                Event::Key(Key::new_mod(KeyCode::Home, KeyMod::Ctrl)),
+            ),
+            // Ctrl-F3 and a cursor report at row 1, column 5 are the same
+            // sequence, the key wins.
+            (
+                "[1;5R",
+                Event::Key(Key::new_mod(KeyCode::F(3), KeyMod::Ctrl)),
+            ),
+        ]);
+        test_parse_event(b'\x1B', &mut map);
+
+        // Cursor position reports in column 1 used to be F3.
+        assert_unsupported(b"[24;1R");
+        assert_unsupported(b"[1;1R");
+        // Modified keys always have 1 as the first parameter.
+        assert_unsupported(b"[5;5A");
+        assert_unsupported(b"[1;;5A");
+        // Unsupported SS3.
+        assert_unsupported(b"O2X");
+        assert_unsupported(b"O2");
+        // Control codepoints and the kitty functional keys are not chars.
+        assert_unsupported(b"[1;5u");
+        assert_unsupported(b"[57399u");
+    }
+
+    #[test]
+    fn test_parse_pushback() {
+        // An Esc cancels a CSI sequence and is pushed back.
+        let mut iter = b"[1;5\x1B[A".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event_pushback(b'\x1B', &mut iter),
+            (Event::Unsupported(b"\x1B[1;5".to_vec()), Some(b'\x1B'))
+        );
+        // The rest is left for the next event.
+        assert_eq!(iter.next().unwrap().unwrap(), b'[');
+        // The public API keeps the byte in the unsupported bytes.
+        let mut iter = b"[1;5\x1B".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event(b'\x1B', &mut iter).unwrap(),
+            Event::Unsupported(b"\x1B[1;5\x1B".to_vec())
+        );
+        // Other control chars too.
+        let mut iter = b"[1\x01".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event_pushback(b'\x1B', &mut iter),
+            (Event::Unsupported(b"\x1B[1".to_vec()), Some(0x01))
+        );
+        // A UTF-8 lead byte followed by a non-continuation byte.
+        let mut iter = b"a".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event_pushback(0xC3, &mut iter),
+            (Event::Unsupported(vec![0xC3]), Some(b'a'))
+        );
+        let mut iter = b"a".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event(0xC3, &mut iter).unwrap(),
+            Event::Unsupported(vec![0xC3, b'a'])
+        );
+        // No pushback for good input.
+        let mut iter = b"[A".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event_pushback(b'\x1B', &mut iter),
+            (Event::Key(Key::new(KeyCode::Up)), None)
+        );
     }
 
     #[test]
