@@ -84,7 +84,9 @@ changed where it was buggy (noted below).
   spurious wakeup instead of returning `WouldBlock` early.
 - macOS: a tty fd above `FD_SETSIZE` (which select can not use) no longer
   makes timed reads return immediately in a busy loop, it falls back to
-  checking every 10ms.
+  checking every 10ms with a non-blocking read.  `poll` now reports whether
+  input is really ready on such an fd (it always reported ready), the byte
+  read to find out is returned by the next read.
 - Unix: `terminal_size()`/`terminal_size_pixels()` no longer leak a file
   descriptor when the ioctl fails.
 - Windows: `terminal_size()` no longer leaks a console handle on every call.

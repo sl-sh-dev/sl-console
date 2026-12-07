@@ -15,7 +15,7 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")?;
-    Ok(SysConsoleIn { tty })
+    Ok(SysConsoleIn { tty, peeked: None })
 }
 
 /// Open and return the write side of a tty.
@@ -70,6 +70,9 @@ impl Write for SysConsoleOut {
 /// Represents system specific part of a tty/console input.
 pub struct SysConsoleIn {
     tty: File,
+    /// A byte read to find out if input was ready (when the fd can not be
+    /// waited on), returned by the next read.
+    peeked: Option<u8>,
 }
 
 impl SysConsoleIn {
@@ -78,6 +81,14 @@ impl SysConsoleIn {
     /// Calls to a get_* function should return a value now.
     /// Retries if interrupted by a signal.
     pub fn poll(&mut self) {
+        if self.peeked.is_some() {
+            return;
+        }
+        #[cfg(target_vendor = "apple")]
+        if self.select_unusable() {
+            self.poll_by_reading(None);
+            return;
+        }
         // On error just return, the following read will report it.
         let _ = wait_readable(self.tty.as_raw_fd(), None);
     }
@@ -87,8 +98,53 @@ impl SysConsoleIn {
     /// Retries (with the remaining time) if interrupted by a signal.
     /// Returns true if the more data was ready, false if timed out.
     pub fn poll_timeout(&mut self, timeout: Duration) -> bool {
+        if self.peeked.is_some() {
+            return true;
+        }
+        #[cfg(target_vendor = "apple")]
+        if self.select_unusable() {
+            return self.poll_by_reading(Some(timeout));
+        }
         // On error report ready so the following read will report it.
         wait_readable(self.tty.as_raw_fd(), Some(timeout)).unwrap_or(true)
+    }
+
+    /// True if select can not be used with the tty fd (above FD_SETSIZE, and
+    /// poll does not work with ttys on Apple platforms).
+    #[cfg(target_vendor = "apple")]
+    fn select_unusable(&self) -> bool {
+        self.tty.as_raw_fd() as usize >= libc::FD_SETSIZE
+    }
+
+    /// Wait for input (forever if timeout is None) by trying a non-blocking
+    /// read every POLL_FALLBACK_INTERVAL, a byte read is kept for the next
+    /// read.  Returns false on timeout.
+    #[cfg(target_vendor = "apple")]
+    fn poll_by_reading(&mut self, timeout: Option<Duration>) -> bool {
+        // A timeout too large to represent as an Instant is the same as forever.
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        loop {
+            let mut byte = [0_u8];
+            match self.tty.read(&mut byte) {
+                Ok(1) => {
+                    self.peeked = Some(byte[0]);
+                    return true;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                // EOF or an error, the following read will report it.
+                _ => return true,
+            }
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|r| r.is_zero()) {
+                return false;
+            }
+            std::thread::sleep(
+                remaining
+                    .unwrap_or(POLL_FALLBACK_INTERVAL)
+                    .min(POLL_FALLBACK_INTERVAL),
+            );
+        }
     }
 
     /// Read from the byte stream.
@@ -96,6 +152,19 @@ impl SysConsoleIn {
     /// This version blocks, the read from the Read trait does not.
     pub(crate) fn read_block(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if let Some(n) = self.take_peeked(buf) {
+                return Ok(n);
+            }
+            #[cfg(target_vendor = "apple")]
+            if self.select_unusable() {
+                self.poll();
+                if let Some(n) = self.take_peeked(buf) {
+                    return Ok(n);
+                }
+            } else {
+                wait_readable(self.tty.as_raw_fd(), None)?;
+            }
+            #[cfg(not(target_vendor = "apple"))]
             wait_readable(self.tty.as_raw_fd(), None)?;
             match self.tty.read(buf) {
                 // Spurious wakeup (or something else read the data first).
@@ -205,9 +274,24 @@ fn wait_readable_once(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     }
 }
 
+impl SysConsoleIn {
+    /// Put a peeked byte (if any) in buf, returns the number of bytes.
+    fn take_peeked(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if buf.is_empty() {
+            return None;
+        }
+        let byte = self.peeked.take()?;
+        buf[0] = byte;
+        Some(1)
+    }
+}
+
 impl Read for SysConsoleIn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.tty.read(buf)
+        match self.take_peeked(buf) {
+            Some(n) => Ok(n),
+            None => self.tty.read(buf),
+        }
     }
 }
 
@@ -279,20 +363,45 @@ mod test {
             assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
             File::from_raw_fd(fd)
         };
-        let mut con = SysConsoleIn { tty };
-        // No select possible, reports "maybe ready" after a short sleep
-        // (not a busy spin and not an error).
+        let mut con = SysConsoleIn { tty, peeked: None };
+        // No select possible, checks by reading: nothing ready times out
+        // (after waiting, not a busy spin and not an error).
         let start = Instant::now();
-        assert!(con.poll_timeout(Duration::from_millis(30)));
-        assert!(start.elapsed() >= POLL_FALLBACK_INTERVAL / 2);
+        assert!(!con.poll_timeout(Duration::from_millis(30)));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert!(!con.poll_timeout(Duration::ZERO));
         let mut buf = [0_u8; 4];
         assert_eq!(
             con.read(&mut buf).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        // A blocking read still works.
-        write.write_all(b"x").unwrap();
-        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        // Ready input is reported (it used to always be "maybe ready") and the
+        // byte read to find out is not lost.
+        write.write_all(b"xy").unwrap();
+        assert!(con.poll_timeout(Duration::ZERO));
+        assert!(con.poll_timeout(Duration::ZERO));
+        con.poll();
+        assert_eq!(con.read(&mut buf[..0]).unwrap(), 0);
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
         assert_eq!(buf[0], b'x');
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'y');
+        // A blocking read still works, also after a poll.
+        write.write_all(b"z").unwrap();
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'z');
+        write.write_all(b"w").unwrap();
+        assert!(con.poll_timeout(Duration::from_millis(30)));
+        assert_eq!(con.read_block(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'w');
+        // A write from another thread wakes up a blocking poll.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            write.write_all(b"v").unwrap();
+        });
+        con.poll();
+        writer.join().unwrap();
+        assert_eq!(con.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'v');
     }
 }
