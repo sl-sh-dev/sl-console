@@ -10,6 +10,12 @@ pub enum Event {
     Key(Key),
     /// A mouse button press, release or wheel use at specific coordinates.
     Mouse(MouseEvent),
+    /// Start of pasted text (bracketed paste, see
+    /// [`EnableBracketedPaste`](crate::input::EnableBracketedPaste)).  The
+    /// pasted text follows as key events, then [`Event::PasteEnd`].
+    PasteStart,
+    /// End of pasted text (bracketed paste).
+    PasteEnd,
     /// An event that cannot currently be evaluated.
     Unsupported(Vec<u8>),
 }
@@ -563,6 +569,9 @@ fn parse_numbered_csi(nums: &[u32], fin: u8) -> io::Result<Event> {
         (b'^', [code]) => Ok(key_mod(special(*code)?, KeyMod::Ctrl)),
         (b'$', [code]) => Ok(key_mod(special(*code)?, KeyMod::Shift)),
         (b'@', [code]) => Ok(key_mod(special(*code)?, KeyMod::CtrlShift)),
+        // Bracketed paste start and end: ESC [ 200 ~ and ESC [ 201 ~
+        (b'~', [200]) => Ok(Event::PasteStart),
+        (b'~', [201]) => Ok(Event::PasteEnd),
         // Special key code with optional modifiers: ESC [ x (; mods) ~
         (b'~', [code]) => Ok(key(special(*code)?)),
         (b'~', [code, mods]) => key_with_mods(special(*code)?, *mods),
@@ -1201,9 +1210,22 @@ mod test {
     }
 
     #[test]
+    fn test_parse_bracketed_paste() {
+        let parse = |b: &[u8]| {
+            let mut iter = b[1..].iter().map(|b| Ok(*b));
+            parse_event(b[0], &mut iter).unwrap()
+        };
+        assert_eq!(parse(b"\x1B[200~"), Event::PasteStart);
+        assert_eq!(parse(b"\x1B[201~"), Event::PasteEnd);
+        // 8 bit CSI.
+        assert_eq!(parse(b"\x9B200~"), Event::PasteStart);
+    }
+
+    #[test]
     fn test_parse_unsupported_has_raw_bytes() {
         // Unsupported events carry the raw bytes (not parsed numbers).
-        assert_unsupported(b"[200~");
+        assert_unsupported(b"[202~");
+        assert_unsupported(b"[200;2~");
         assert_unsupported(b"[99~");
         assert_unsupported(b"[3;9~");
         assert_unsupported(b"[1;2;3~");

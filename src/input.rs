@@ -1,5 +1,6 @@
 //! User input: reading events and keys from the console and mouse support.
 
+use std::fmt;
 use std::io::{self, Write};
 use std::ops;
 use std::time::Duration;
@@ -235,6 +236,15 @@ impl<R: ConsoleRead> ConsoleReadExt for R {
         }
     }
 }
+
+derive_csi_sequence!(
+    "Enable bracketed paste: the terminal reports pasted text between \
+     [`Event::PasteStart`] and [`Event::PasteEnd`] (if it supports it).  \
+     Disable it with [`DisableBracketedPaste`] before exiting.",
+    EnableBracketedPaste,
+    "?2004h"
+);
+derive_csi_sequence!("Disable bracketed paste.", DisableBracketedPaste, "?2004l");
 
 /// A sequence of escape codes to enable terminal mouse support.
 const ENTER_MOUSE_SEQUENCE: &str = csi!("?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h");
@@ -577,9 +587,30 @@ mod test {
     }
 
     #[test]
+    fn test_bracketed_paste() {
+        assert_eq!(EnableBracketedPaste.to_string(), "\x1B[?2004h");
+        assert_eq!(DisableBracketedPaste.to_string(), "\x1B[?2004l");
+        assert_eq!(AsRef::<[u8]>::as_ref(&EnableBracketedPaste), b"\x1B[?2004h");
+        // Pasted text arrives as keys between the start and end events.
+        let con = bytes(b"a\x1B[200~jk\x1B[201~b");
+        let events: Vec<_> = con.events().map(|e| e.unwrap()).collect();
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(key(KeyCode::Char('a'))),
+                Event::PasteStart,
+                Event::Key(key(KeyCode::Char('j'))),
+                Event::Key(key(KeyCode::Char('k'))),
+                Event::PasteEnd,
+                Event::Key(key(KeyCode::Char('b'))),
+            ]
+        );
+    }
+
+    #[test]
     fn test_get_key() {
         // Non-key events are skipped.
-        let mut con = bytes(b"\x1B[<0;3;4M\x1B[200~z");
+        let mut con = bytes(b"\x1B[<0;3;4M\x1B[200~z\x1B[201~");
         assert_eq!(con.get_key().unwrap().unwrap(), key(KeyCode::Char('z')));
         assert!(con.get_key().is_none());
 

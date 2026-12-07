@@ -3,8 +3,9 @@
 ## 0.11.0
 
 Maintenance release: modernized the crate, trimmed dependencies and fixed a
-number of input parsing bugs.  The public API is unchanged, but some behavior
-changed where it was buggy (noted below).
+number of input parsing bugs.  The public API is unchanged except for bracketed
+paste support (new `Event` variants, see below), some behavior changed where it
+was buggy (noted below).
 
 ### Toolchain and dependencies
 
@@ -111,6 +112,15 @@ changed where it was buggy (noted below).
 - `MouseTerminal`, `HideCursor` and `AlternateScreen` no longer panic in
   `drop` on a write error (which would abort if already unwinding) and now
   flush.
+
+### Bracketed paste
+
+- `input::EnableBracketedPaste` and `input::DisableBracketedPaste` turn
+  bracketed paste on and off.  Pasted text is then reported between the new
+  `Event::PasteStart` and `Event::PasteEnd` events (`ESC [ 200 ~` and
+  `ESC [ 201 ~`, previously unsupported), so applications can tell pasted
+  text from typed keys.  Adding `Event` variants breaks exhaustive matches on
+  `Event`.
 
 ### Other
 

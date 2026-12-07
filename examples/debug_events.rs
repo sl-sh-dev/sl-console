@@ -44,6 +44,8 @@ fn main() {
             Event::Mouse(me) => {
                 log::info!("Mouse Event: {:?}.", me);
             }
+            Event::PasteStart => log::info!("Paste start."),
+            Event::PasteEnd => log::info!("Paste end."),
             Event::Unsupported(uns) => {
                 log::info!("Unsupported: {:?}.", uns);
             }
