@@ -360,9 +360,14 @@ mod test {
         )
         .events();
 
+        // A control char ends the sequence, ESC [ was Alt-[.
         assert_eq!(
             i.next().unwrap().unwrap(),
-            Event::Unsupported(vec![0x1B, b'[', 0x00])
+            Event::Key(Key::new_mod(KeyCode::Char('['), KeyMod::Alt))
+        );
+        assert_eq!(
+            i.next().unwrap().unwrap(),
+            Event::Key(Key::new(KeyCode::Null))
         );
         assert_eq!(
             i.next().unwrap().unwrap(),
@@ -423,8 +428,9 @@ mod test {
 
             assert_eq!(
                 i.next().unwrap(),
-                Event::Unsupported(vec![0x1B, b'[', 0x00])
+                Event::Key(Key::new_mod(KeyCode::Char('['), KeyMod::Alt))
             );
+            assert_eq!(i.next().unwrap(), Event::Key(Key::new(KeyCode::Null)));
             assert_eq!(i.next().unwrap(), Event::Key(Key::new(KeyCode::Char('b'))));
             assert_eq!(i.next().unwrap(), Event::Key(Key::new(KeyCode::Char('c'))));
             assert_eq!(i.next().unwrap(), Event::Key(Key::new(KeyCode::Backspace)));
@@ -754,6 +760,64 @@ mod test {
             Key::new_mod(KeyCode::Char('a'), KeyMod::Ctrl)
         );
         assert!(con.get_event().is_none());
+    }
+
+    #[test]
+    fn test_pushback_all_sequences() {
+        let up = || Event::Key(key(KeyCode::Up));
+        let down = || Event::Key(key(KeyCode::Down));
+        let unsupported = |b: &[u8]| Event::Unsupported(b.to_vec());
+        let cases: Vec<(&[u8], Vec<Event>)> = vec![
+            // Alt-[ / Alt-O then a key sequence in the same read.
+            (
+                b"\x1B[\x1B[A",
+                vec![
+                    Event::Key(Key::new_mod(KeyCode::Char('['), KeyMod::Alt)),
+                    up(),
+                ],
+            ),
+            (
+                b"\x1BO\x1B[B",
+                vec![
+                    Event::Key(Key::new_mod(KeyCode::Char('O'), KeyMod::Alt)),
+                    down(),
+                ],
+            ),
+            // Truncated SS3 / Linux console sequences.
+            (b"\x1BO5\x1B[B", vec![unsupported(b"\x1BO5"), down()]),
+            (b"\x1B[[\x1B[A", vec![unsupported(b"\x1B[["), up()]),
+            // Alt-O and a digit then a char, the char is not lost.
+            (
+                b"\x1BO2x",
+                vec![unsupported(b"\x1BO2"), Event::Key(key(KeyCode::Char('x')))],
+            ),
+            // CAN/SUB cancel the sequence and are not keys.
+            (
+                b"\x1B[1;2\x18x",
+                vec![
+                    unsupported(b"\x1B[1;2\x18"),
+                    Event::Key(key(KeyCode::Char('x'))),
+                ],
+            ),
+            (b"\x1B[\x1A", vec![unsupported(b"\x1B[\x1A")]),
+            // Other controls end the sequence and are keys.
+            (
+                b"\x1B[\x01",
+                vec![
+                    Event::Key(Key::new_mod(KeyCode::Char('['), KeyMod::Alt)),
+                    Event::Key(Key::new_mod(KeyCode::Char('a'), KeyMod::Ctrl)),
+                ],
+            ),
+        ];
+        for (input, expected) in cases {
+            let con = bytes(input);
+            let events: Vec<Event> = con.events().map(|e| e.unwrap()).collect();
+            assert_eq!(events, expected, "input {input:?}");
+        }
+        // Raw bytes do not include the pushed back byte.
+        let mut con = bytes(b"\x1B[\x1B[A");
+        assert_eq!(con.get_event_and_raw(None).unwrap().unwrap().1, b"\x1B[");
+        assert_eq!(con.get_event_and_raw(None).unwrap().unwrap().1, b"\x1B[A");
     }
 
     #[test]

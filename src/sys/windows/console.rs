@@ -23,6 +23,13 @@ const ESCAPE_WAIT: Duration = Duration::from_millis(3);
 /// spin.
 const READ_BACKOFF: Duration = Duration::from_millis(10);
 
+/// Consecutive read errors (other than aborted reads) before the reader
+/// thread gives up and input is at EOF.
+const MAX_READ_ERRORS: u32 = 100;
+
+/// Win32 error for a read aborted by Ctrl-C (or Ctrl-Break).
+const ERROR_OPERATION_ABORTED: i32 = 995;
+
 /// Bytes the reader thread can get ahead of the reads.
 const CHANNEL_SIZE: usize = 64 * 1024;
 
@@ -101,6 +108,7 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
         let mut wide = [0_u16; 512];
         let mut decoder = Utf16Decoder::default();
         let mut bytes = Vec::new();
+        let mut errors = 0;
         loop {
             let res = match read_console(&reader, &mut wide) {
                 // Nothing read (Ctrl-C or Ctrl-Z in cooked mode for instance),
@@ -110,15 +118,25 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
                     continue;
                 }
                 Ok(n) => {
+                    errors = 0;
                     bytes.clear();
                     decoder.decode(&wide[..n], &mut bytes);
                     bytes.iter().try_for_each(|b| send.send(Ok(*b)))
                 }
+                // Ctrl-C (in cooked mode) aborts the read, not an error.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED) => {
+                    thread::sleep(READ_BACKOFF);
+                    continue;
+                }
                 Err(e) => {
-                    // Report the error and keep reading (errors such as an
-                    // aborted read on Ctrl-C are transient), pause so a
-                    // persistent error does not spin.
+                    // Report the error and keep reading, pause so a
+                    // persistent error does not spin.  Give up (EOF) if it
+                    // keeps failing (the console is gone).
+                    errors += 1;
+                    if errors > MAX_READ_ERRORS {
+                        return;
+                    }
                     let res = send.send(Err(e));
                     thread::sleep(READ_BACKOFF);
                     res

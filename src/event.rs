@@ -174,13 +174,17 @@ pub fn parse_event<I>(item: u8, iter: &mut I) -> io::Result<Event>
 where
     I: Iterator<Item = io::Result<u8>>,
 {
-    // Public API, keep any pushed back byte in the unsupported bytes.
-    Ok(match parse_event_pushback(item, iter) {
-        (Event::Unsupported(mut seq), Some(byte)) => {
-            seq.push(byte);
-            Event::Unsupported(seq)
+    // Public API, a byte can not be pushed back so a sequence that was
+    // interrupted is unsupported (including the interrupting byte).
+    let mut seq = vec![item];
+    let mut iter = iter.inspect(|k| {
+        if let Ok(k) = k {
+            seq.push(*k);
         }
-        (event, _) => event,
+    });
+    Ok(match parse_event_pushback(item, &mut iter) {
+        (_, Some(_)) => Event::Unsupported(seq),
+        (event, None) => event,
     })
 }
 
@@ -205,35 +209,50 @@ where
     match result {
         Ok(event) => (event, None),
         Err(error) => {
-            let pushback = error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<Pushback>())
-                .map(|p| p.0);
-            if pushback.is_some() {
-                // The pushed back byte was the last one read.
-                control_seq.pop();
-            }
             log::debug!("Failed to parse event {control_seq:?}: {error}");
-            (Event::Unsupported(control_seq), pushback)
+            match error.into_inner().map(|e| e.downcast::<Pushback>()) {
+                Some(Ok(pushback)) => {
+                    // The pushed back byte was the last one read.
+                    control_seq.pop();
+                    let event = pushback.event.unwrap_or(Event::Unsupported(control_seq));
+                    (event, Some(pushback.byte))
+                }
+                _ => (Event::Unsupported(control_seq), None),
+            }
         }
     }
 }
 
-/// Parse error payload: the last byte read is not part of the sequence and
-/// should be used for the next event.
+/// Parse error payload: the last byte read (`byte`) is not part of the
+/// sequence and should be used for the next event.  The bytes before it are
+/// `event` (or unsupported if None).
 #[derive(Debug)]
-struct Pushback(u8);
+struct Pushback {
+    byte: u8,
+    event: Option<Event>,
+}
 
 impl std::fmt::Display for Pushback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Sequence interrupted by byte {:#04x}", self.0)
+        write!(f, "Sequence interrupted by byte {:#04x}", self.byte)
     }
 }
 
 impl std::error::Error for Pushback {}
 
 fn pushback_error(byte: u8) -> Error {
-    Error::other(Pushback(byte))
+    Error::other(Pushback { byte, event: None })
+}
+
+/// A control byte `c` inside an escape sequence.  CAN and SUB cancel the
+/// sequence (ECMA-48), any other control (an Esc in particular) ends it and
+/// starts the next event: the bytes before it are `event` if they are a
+/// complete key (ESC [ is Alt-[ for instance) otherwise unsupported.
+fn control_in_sequence(c: u8, event: Option<Event>) -> Error {
+    match c {
+        0x18 | 0x1A => parse_error("Sequence cancelled"),
+        _ => Error::other(Pushback { byte: c, event }),
+    }
 }
 
 /// Maximum length of CSI parameters we will accept (protects against
@@ -301,6 +320,10 @@ where
         Some(Ok(b'[')) => match iter.next() {
             // Nothing followed so this is Alt-[ not a CSI.
             None | Some(Err(_)) => Ok(key_mod(KeyCode::Char('['), KeyMod::Alt)),
+            Some(Ok(c @ 0x00..=0x1F)) => Err(control_in_sequence(
+                c,
+                Some(key_mod(KeyCode::Char('['), KeyMod::Alt)),
+            )),
             Some(Ok(first)) => parse_csi_from(first, iter),
         },
         // Consistent with the unmodified enter and tab keys.
@@ -327,11 +350,17 @@ where
     match iter.next() {
         // Nothing followed so this is Alt-O.
         None | Some(Err(_)) => Ok(key_mod(KeyCode::Char('O'), KeyMod::Alt)),
+        Some(Ok(c @ 0x00..=0x1F)) => Err(control_in_sequence(
+            c,
+            Some(key_mod(KeyCode::Char('O'), KeyMod::Alt)),
+        )),
         // Modifier digit (ESC O 5 P is Ctrl-F1, ESC O 2 P Shift-F1 ...).
         Some(Ok(m @ b'2'..=b'8')) => match iter.next() {
             Some(Ok(c)) => match parse_other_special_key_code(c) {
                 Some(code) => key_with_mods(code, (m - b'0') as u32),
-                None => Err(parse_error("Unknown escape code after ESC O <mods>")),
+                // Not a key, most likely Alt-O and the digit typed fast,
+                // keep this byte for the next event.
+                None => Err(control_in_sequence(c, None)),
             },
             _ => Err(parse_error("Incomplete escape code after ESC O <mods>")),
         },
@@ -427,6 +456,7 @@ where
         // Linux console F1-F5.
         b'[' => match iter.next() {
             Some(Ok(val @ b'A'..=b'E')) => Ok(key(KeyCode::F(1 + val - b'A'))),
+            Some(Ok(c @ 0x00..=0x1F)) => Err(control_in_sequence(c, None)),
             _ => Err(parse_error("Failed to parse csi code [")),
         },
         b'D' => Ok(key(KeyCode::Left)),
@@ -489,9 +519,9 @@ where
             Some(Ok(b'$')) if rxvt_dollar && !params.contains(&b';') => {
                 return Ok((params, b'$'));
             }
-            // An Esc (or other control) cancels the sequence (ECMA-48), it
-            // is most likely the start of the next key/sequence.
-            Some(Ok(c @ 0x00..=0x1F)) => return Err(pushback_error(c)),
+            // An Esc (or other control) ends the sequence, it is most
+            // likely the start of the next key/sequence.
+            Some(Ok(c @ 0x00..=0x1F)) => return Err(control_in_sequence(c, None)),
             Some(Ok(c)) if params.len() < MAX_CSI_PARAM_LEN => params.push(c),
             Some(Ok(_)) => return Err(parse_error("CSI sequence too long")),
             None | Some(Err(_)) => return Err(parse_error("Incomplete CSI sequence")),
@@ -1325,6 +1355,21 @@ mod test {
         assert_eq!(
             parse_event(0xC3, &mut iter).unwrap(),
             Event::Unsupported(vec![0xC3, b'a'])
+        );
+        // A complete key before the pushed back byte.
+        let mut iter = b"[\x1B".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event_pushback(b'\x1B', &mut iter),
+            (
+                Event::Key(Key::new_mod(KeyCode::Char('['), KeyMod::Alt)),
+                Some(b'\x1B')
+            )
+        );
+        // The public API can not push back so it is unsupported.
+        let mut iter = b"[\x1B".iter().map(|b| Ok(*b));
+        assert_eq!(
+            parse_event(b'\x1B', &mut iter).unwrap(),
+            Event::Unsupported(b"\x1B[\x1B".to_vec())
         );
         // No pushback for good input.
         let mut iter = b"[A".iter().map(|b| Ok(*b));

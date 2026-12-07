@@ -41,7 +41,10 @@ changed where it was buggy (noted below).
 - A stray/invalid UTF-8 byte no longer consumes up to three following input
   bytes, and an invalid continuation byte is used for the next event.
 - A truncated sequence followed by an Esc (or other control char) no longer
-  swallows the next sequence: the Esc starts the next event (ECMA-48 cancel).
+  swallows the next sequence: the Esc starts the next event (`ESC [ ESC [ A`
+  is Alt-[ then Up).  CAN/SUB cancel a sequence (ECMA-48) and are not keys.
+  The public `parse_event()` can not push a byte back so it still reports
+  these as unsupported (including the interrupting byte).
 - `CSI u` (fixterms) keys with codepoints above 255 are now parsed (they were
   dropped), `CSI <code> u` without modifiers is supported, Enter/Tab are
   reported as `Char('\n')`/`Char('\t')` (consistent with the unmodified keys)
@@ -63,7 +66,8 @@ changed where it was buggy (noted below).
 - Cursor keys and Home/End in application mode (`ESC O A` etc.) are now
   recognized, as are SS3 keys with a modifier digit (`ESC O 2 P` is
   Shift-F1, previously only `ESC O 5 P..S` and the final byte leaked out as a
-  key press).
+  key press).  If the byte after the digit is not a key it is kept for the
+  next event.
 - SGR/rxvt/X10 mouse events with modifier keys held, and drags with any
   button, are now recognized (drag is `MouseEvent::Hold`, as SGR already
   reported).
@@ -88,10 +92,11 @@ changed where it was buggy (noted below).
   `ReadConsoleW` and converts from UTF-16 (`ReadFile` returned bytes in the
   console code page, usually not UTF-8).  It also reads in blocks instead of
   a byte per syscall.
-- Windows: the input thread no longer exits on an empty read (Ctrl-C/Ctrl-Z
-  in cooked mode), which made all following reads EOF, and backs off on read
-  errors instead of spinning.  Its channel is bounded so a persistent error
-  can not use unbounded memory.
+- Windows: the input thread no longer exits on an empty or aborted read
+  (Ctrl-C/Ctrl-Z in cooked mode), which made all following reads EOF.  It
+  backs off on read errors instead of spinning and gives up (EOF) after 100
+  consecutive errors.  Its channel is bounded so it can not use unbounded
+  memory.
 - Windows: input bytes read just before a read error are no longer dropped.
 - Windows: the console input handle used for raw mode is owned by the
   console (the input thread uses a duplicate).
@@ -125,8 +130,10 @@ changed where it was buggy (noted below).
   followed by its characters.  Esc and a key arriving in the same read (or
   within 50ms when the Esc arrived together with the previous key) are
   Alt + key, as with most terminal libraries.
-- Some sequences are ambiguous, e.g. `ESC [ 1 ; 5 R` is both Ctrl-F3 and a
-  cursor position report (row 1, column 5) and is reported as the key.
+- Some sequences are ambiguous: `ESC [ 1 ; 2..8 R` is both a modified F3
+  and a cursor position report (row 1, columns 2-8).  Input events report it
+  as the key and `cursor_pos()` as the position, so a modified F3 typed
+  right before a `cursor_pos()` call can be taken as its reply.
 
 ## 0.10.1 and earlier
 

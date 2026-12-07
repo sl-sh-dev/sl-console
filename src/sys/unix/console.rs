@@ -253,7 +253,8 @@ mod test {
     #[test]
     fn test_large_fd_fallback() {
         const BIG_FD: i32 = 2000;
-        // Need a file limit above BIG_FD, skip if it can not be raised.
+        // Need a file limit above BIG_FD (with room for other tests' fds),
+        // skip if it can not be raised.
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -261,8 +262,8 @@ mod test {
         // SAFETY: lim is a valid rlimit to fill in / read.
         unsafe {
             assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
-            if lim.rlim_cur <= BIG_FD as libc::rlim_t {
-                lim.rlim_cur = (BIG_FD + 1) as libc::rlim_t;
+            if lim.rlim_cur <= (BIG_FD + 100) as libc::rlim_t {
+                lim.rlim_cur = (BIG_FD + 100) as libc::rlim_t;
                 if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
                     return;
                 }
@@ -272,9 +273,11 @@ mod test {
         // SAFETY: duplicating an open fd to an unused fd number we then own,
         // making it non-blocking like the tty.
         let tty = unsafe {
-            assert_eq!(libc::dup2(read.as_raw_fd(), BIG_FD), BIG_FD);
-            assert_eq!(libc::fcntl(BIG_FD, libc::F_SETFL, libc::O_NONBLOCK), 0);
-            File::from_raw_fd(BIG_FD)
+            // Lowest free fd >= BIG_FD (dup2 could close another test's fd).
+            let fd = libc::fcntl(read.as_raw_fd(), libc::F_DUPFD, BIG_FD);
+            assert!(fd >= BIG_FD);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            File::from_raw_fd(fd)
         };
         let mut con = SysConsoleIn { tty };
         // No select possible, reports "maybe ready" after a short sleep

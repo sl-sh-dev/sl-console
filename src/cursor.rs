@@ -161,6 +161,10 @@ pub fn goto(x: u16, y: u16) -> io::Result<()> {
 /// terminal's reply, so it needs raw mode to work reliably (otherwise the
 /// reply is line buffered and echoed).  Input that arrives before the reply
 /// (keys typed ahead) will be discarded.  Times out after 100ms.
+///
+/// A modified F3 key (`ESC [ 1 ; 2..8 R`) typed just before the reply is
+/// indistinguishable from a reply with the cursor in row 1 and will be
+/// returned as the position.
 pub fn cursor_pos() -> io::Result<(u16, u16)> {
     {
         let mut conout = conout_r()?.lock();
