@@ -90,6 +90,11 @@ was buggy (noted below).
   read to find out is returned by the next read.
 - Unix: `terminal_size()`/`terminal_size_pixels()` no longer leak a file
   descriptor when the ioctl fails.
+- Unix: leaving raw mode (and dropping the console) restores the terminal
+  settings it had when raw mode was last entered, not the ones it had when
+  the console was opened.  A program run between two raw mode sessions (a
+  shell running `stty -echo` between prompts) used to have its changes
+  undone.
 - Windows: `terminal_size()` no longer leaks a console handle on every call.
 - Windows: non-ASCII input is now UTF-8.  The input thread reads with
   `ReadConsoleW` and converts from UTF-16 (`ReadFile` returned bytes in the

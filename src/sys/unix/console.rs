@@ -51,6 +51,11 @@ impl SysConsoleOut {
     pub fn activate_raw_mode(&mut self, _conin: &SysConsoleIn) -> io::Result<()> {
         let tty_fd = self.tty.as_raw_fd();
         let mut ios = get_terminal_attr_fd(tty_fd)?;
+        // The settings to go back to (suspend_raw_mode, drop) are the ones the terminal has
+        // now, not the ones it had when it was opened: a program run between two reads may
+        // have changed them (`stty -echo`), and they stay, as with readline.  (set_raw_mode
+        // only activates raw mode when it is off, so these are never raw settings.)
+        self.prev_ios = ios;
         raw_terminal_attr(&mut ios);
         set_terminal_attr_fd(tty_fd, &ios)?;
         Ok(())
