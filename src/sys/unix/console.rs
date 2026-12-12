@@ -3,11 +3,49 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 use super::Termios;
 use crate::sys::attr::{get_terminal_attr_fd, raw_terminal_attr, set_terminal_attr_fd};
+
+/// The tty is kept on a high fd, out of the way of the ones a shell's user opens (`exec
+/// 3>file`, `exec 10>file`: one in use can't be had): 255 and up, as bash keeps its own, or
+/// with a lower fd limit the highest free one under it, but not below LOW_FD.
+const HIGH_FD: RawFd = 255;
+const LOW_FD: RawFd = 10;
+
+/// file on a high fd (see HIGH_FD; close-on-exec, as file was), if one is free.
+fn high(file: File) -> File {
+    if file.as_raw_fd() >= HIGH_FD {
+        return file;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is a valid rlimit, which getrlimit only writes into.
+    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit
+            .rlim_cur
+            .saturating_sub(1)
+            .min(HIGH_FD as libc::rlim_t) as RawFd
+    } else {
+        HIGH_FD
+    };
+    // (F_DUPFD_CLOEXEC gives the lowest free fd from min up, or fails.)
+    // SAFETY: fcntl only takes integers; it returns a new fd or -1.
+    let copy = (LOW_FD..=top)
+        .rev()
+        .map(|min| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min) })
+        .find(|copy| *copy >= 0);
+    match copy {
+        // SAFETY: copy is a new fd that nothing else owns; file (the low one) is closed on
+        // return.
+        Some(copy) => unsafe { File::from_raw_fd(copy) },
+        None => file,
+    }
+}
 
 /// Open and return the read side of a tty.
 pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
@@ -15,12 +53,13 @@ pub fn open_syscon_in() -> io::Result<SysConsoleIn> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")?;
+    let tty = high(tty);
     Ok(SysConsoleIn { tty, peeked: None })
 }
 
 /// Open and return the write side of a tty.
 pub fn open_syscon_out() -> io::Result<SysConsoleOut> {
-    let tty = OpenOptions::new().write(true).open("/dev/tty")?;
+    let tty = high(OpenOptions::new().write(true).open("/dev/tty")?);
     let tty_fd = tty.as_raw_fd();
     let ios = get_terminal_attr_fd(tty_fd)?;
     let prev_ios = ios;
@@ -315,7 +354,17 @@ impl AsRawFd for SysConsoleIn {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::os::unix::io::FromRawFd;
+
+    /// The tty is kept on a high fd, out of the way of the fds a shell's user opens (3 and
+    /// up, 10 and up in bash).
+    #[test]
+    fn tty_fds_are_high() {
+        // (Without a tty there is nothing to check.)
+        if let (Ok(conin), Ok(conout)) = (open_syscon_in(), open_syscon_out()) {
+            assert!(conin.tty.as_raw_fd() >= 100, "{}", conin.tty.as_raw_fd());
+            assert!(conout.tty.as_raw_fd() >= 100, "{}", conout.tty.as_raw_fd());
+        }
+    }
 
     fn pipe() -> (File, File) {
         let mut fds = [0; 2];
