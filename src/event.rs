@@ -279,6 +279,12 @@ fn key_mod(code: KeyCode, mods: KeyMod) -> Event {
 
 /// Make a key event with an xterm style modifier parameter (1 is no modifier).
 fn key_with_mods(code: KeyCode, mods: u32) -> io::Result<Event> {
+    // The kitty protocol also reports Caps Lock (64) and Num Lock (128), they do
+    // not make it another key.  mods is 1 + the modifier bits.
+    let mods = match mods.checked_sub(1) {
+        Some(bits) => (bits & !(64 | 128)) + 1,
+        None => mods,
+    };
     if mods == 1 {
         Ok(key(code))
     } else {
@@ -421,8 +427,29 @@ fn parse_libtickit_key_codes(code: u32) -> Option<KeyCode> {
         13 => Some(KeyCode::Char('\n')),
         27 => Some(KeyCode::Esc),
         127 => Some(KeyCode::Backspace),
-        // Other control chars are not keys, the private use area is used for
-        // functional keys by the kitty protocol (not supported).
+        // The keypad with the kitty keyboard protocol, the same keys as without
+        // it.
+        57399..=57408 => char::from_digit(code - 57399, 10).map(KeyCode::Char),
+        57409 => Some(KeyCode::Char('.')),
+        57410 => Some(KeyCode::Char('/')),
+        57411 => Some(KeyCode::Char('*')),
+        57412 => Some(KeyCode::Char('-')),
+        57413 => Some(KeyCode::Char('+')),
+        57414 => Some(KeyCode::Char('\n')),
+        57415 => Some(KeyCode::Char('=')),
+        57416 => Some(KeyCode::Char(',')),
+        57417 => Some(KeyCode::Left),
+        57418 => Some(KeyCode::Right),
+        57419 => Some(KeyCode::Up),
+        57420 => Some(KeyCode::Down),
+        57421 => Some(KeyCode::PageUp),
+        57422 => Some(KeyCode::PageDown),
+        57423 => Some(KeyCode::Home),
+        57424 => Some(KeyCode::End),
+        57425 => Some(KeyCode::Insert),
+        57426 => Some(KeyCode::Delete),
+        // Other control chars are not keys, the rest of the private use area is
+        // used for other functional keys by the kitty protocol (not supported).
         1..=31 | 0x80..=0x9F | 0xE000..=0xF8FF => None,
         code => char::from_u32(code).map(KeyCode::Char),
     }
@@ -1342,7 +1369,7 @@ mod test {
         assert_unsupported(b"O2");
         // Control codepoints and the kitty functional keys are not chars.
         assert_unsupported(b"[1;5u");
-        assert_unsupported(b"[57399u");
+        assert_unsupported(b"[57358u");
     }
 
     #[test]
@@ -1486,6 +1513,84 @@ mod test {
                 }
             }
             test_parse_event_dynamic(*item, &mut map);
+        }
+    }
+
+    /// Parse seq (what follows the Esc).
+    fn parse_seq(seq: &str) -> Event {
+        parse_event(b'\x1B', &mut seq.bytes().map(Ok)).unwrap()
+    }
+
+    #[test]
+    fn test_parse_kitty_lock_keys() {
+        let key = |code, mods| Event::Key(Key { code, mods });
+        // 1 + the bits: Caps Lock 64, Num Lock 128 or both.
+        for lock in [0, 64, 128, 192] {
+            for (seq, code, mods) in [
+                (
+                    format!("[99;{}u", 5 + lock),
+                    KeyCode::Char('c'),
+                    KeyMod::Ctrl,
+                ),
+                (
+                    format!("[13;{}u", 2 + lock),
+                    KeyCode::Char('\n'),
+                    KeyMod::Shift,
+                ),
+                (format!("[1;{}A", 5 + lock), KeyCode::Up, KeyMod::Ctrl),
+                (format!("[3;{}~", 3 + lock), KeyCode::Delete, KeyMod::Alt),
+            ] {
+                assert_eq!(parse_seq(&seq), key(code, Some(mods)), "{seq}");
+            }
+            assert_eq!(
+                parse_seq(&format!("[27;{}u", 1 + lock)),
+                key(KeyCode::Esc, None)
+            );
+            assert_eq!(
+                parse_seq(&format!("[1;{}A", 1 + lock)),
+                key(KeyCode::Up, None)
+            );
+        }
+        // Super, hyper and meta make it another key (not supported), 0 is not
+        // valid.
+        for mods in [0, 9, 17, 33, 9 + 128] {
+            let seq = format!("[99;{mods}u");
+            assert!(matches!(parse_seq(&seq), Event::Unsupported(_)), "{seq}");
+        }
+    }
+
+    #[test]
+    fn test_parse_kitty_keypad() {
+        let codes: Vec<_> = (57399..=57426)
+            .map(|code| match parse_seq(&format!("[{code}u")) {
+                Event::Key(Key { code, mods: None }) => code,
+                event => panic!("{code}: {event:?}"),
+            })
+            .collect();
+        let mut expected: Vec<_> = "0123456789./*-+\n=,".chars().map(KeyCode::Char).collect();
+        expected.extend([
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Insert,
+            KeyCode::Delete,
+        ]);
+        assert_eq!(codes, expected);
+        assert_eq!(
+            parse_seq("[57400;133u"),
+            Event::Key(Key::new_mod(KeyCode::Char('1'), KeyMod::Ctrl))
+        );
+        // Not keypad keys: Caps Lock, begin.
+        for code in [57358, 57398, 57427] {
+            assert!(matches!(
+                parse_seq(&format!("[{code}u")),
+                Event::Unsupported(_)
+            ));
         }
     }
 }

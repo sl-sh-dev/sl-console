@@ -50,7 +50,8 @@ was buggy (noted below).
   dropped), `CSI <code> u` without modifiers is supported, Enter/Tab are
   reported as `Char('\n')`/`Char('\t')` (consistent with the unmodified keys)
   and codepoint 0 as `Null`.  Other control codepoints and the private use
-  area (kitty functional keys) are unsupported instead of chars.
+  area (kitty functional keys, except the keypad) are unsupported instead of
+  chars.
 - A modifier parameter of 1 (no modifiers), e.g. `ESC [ 3 ; 1 ~`, is now
   parsed as the unmodified key.  Modified cursor/F1-F4 keys must have 1 as
   the first parameter (`ESC [ 1 ; 5 A`) and a cursor position report in
@@ -126,6 +127,12 @@ was buggy (noted below).
   `ESC [ 201 ~`, previously unsupported), so applications can tell pasted
   text from typed keys.  Adding `Event` variants breaks exhaustive matches on
   `Event`.
+
+### Kitty keyboard protocol
+
+- For programs that turn on its first flag (`CSI > 1 u`): keys pressed with Caps
+  Lock or Num Lock on and the keypad keys are now parsed, they were
+  unsupported.  Terminals only send these when the protocol is on.
 
 ### Escape timeout
 
