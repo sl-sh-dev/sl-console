@@ -127,6 +127,13 @@ was buggy (noted below).
   text from typed keys.  Adding `Event` variants breaks exhaustive matches on
   `Event`.
 
+### Escape timeout
+
+- `Conin::set_escape_timeout()` waits a little after an Esc that arrives on its
+  own, so that an escape sequence split right after its Esc is not read as an
+  Esc key and typed characters.  Off by default (nothing changes), for programs
+  that get a lot of input, with mouse support for instance.
+
 ### Other
 
 - README examples fixed (they used APIs that no longer exist) and are now
@@ -144,7 +151,8 @@ was buggy (noted below).
 
 - A lone Esc that arrives in its own read is reported immediately, so an
   escape sequence split over reads (rare, very slow links) is seen as Esc
-  followed by its characters.  Esc and a key arriving in the same read (or
+  followed by its characters, unless `Conin::set_escape_timeout()` is used.
+  Esc and a key arriving in the same read (or
   within 50ms when the Esc arrived together with the previous key) are
   Alt + key, as with most terminal libraries.
 - Some sequences are ambiguous: `ESC [ 1 ; 2..8 R` is both a modified F3

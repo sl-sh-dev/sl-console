@@ -38,6 +38,8 @@ pub struct MockState {
     pub raw_error: Option<io::ErrorKind>,
     /// Leftover byte from parsing events (like ConsoleIn).
     pub leftover: Option<u8>,
+    /// How long to wait after a lone Esc (like ConsoleIn).
+    pub esc_timeout: Option<Duration>,
     /// Timeouts passed to read_timeout.
     pub timeouts: Vec<Option<Duration>>,
 }
@@ -106,7 +108,8 @@ impl ConsoleRead for MockConsole {
         timeout: Option<Duration>,
     ) -> Option<io::Result<(Event, Vec<u8>)>> {
         let mut leftover = self.state.borrow_mut().leftover.take();
-        let res = event_and_raw(self, timeout, &mut leftover);
+        let esc_timeout = self.state.borrow().esc_timeout;
+        let res = event_and_raw(self, timeout, &mut leftover, esc_timeout);
         self.state.borrow_mut().leftover = leftover;
         res
     }

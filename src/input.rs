@@ -55,9 +55,10 @@ pub(crate) const SEQUENCE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Iterator over the remaining bytes of a sequence, each with a short timeout.
 ///
-/// Ends (or returns an error) if no byte arrives within [`SEQUENCE_TIMEOUT`].
+/// Ends (or returns an error) if no byte arrives within timeout.
 struct SequenceBytes<'a, R: ?Sized> {
     source: &'a mut R,
+    timeout: Duration,
 }
 
 impl<R: ConsoleRead + ?Sized> Iterator for SequenceBytes<'_, R> {
@@ -66,7 +67,7 @@ impl<R: ConsoleRead + ?Sized> Iterator for SequenceBytes<'_, R> {
     fn next(&mut self) -> Option<io::Result<u8>> {
         let mut buf = [0_u8; 1];
         loop {
-            return match self.source.read_timeout(&mut buf, Some(SEQUENCE_TIMEOUT)) {
+            return match self.source.read_timeout(&mut buf, Some(self.timeout)) {
                 Ok(0) => None,
                 Ok(_) => Some(Ok(buf[0])),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -76,15 +77,28 @@ impl<R: ConsoleRead + ?Sized> Iterator for SequenceBytes<'_, R> {
     }
 }
 
+/// The rest of a sequence that has started.
+fn sequence_bytes<R: ConsoleRead + ?Sized>(source: &mut R) -> SequenceBytes<'_, R> {
+    SequenceBytes {
+        source,
+        timeout: SEQUENCE_TIMEOUT,
+    }
+}
+
 /// Get the next input event and the bytes that define it.
 ///
 /// If timeout is None this blocks until input is available, otherwise it
 /// returns a WouldBlock error if no input arrives before timeout.  leftover
 /// holds a byte that was read but not used by the previous event.
+///
+/// esc_timeout is how long to wait for the rest of an escape sequence after an
+/// Esc that arrived on its own, None reports it as the Esc key at once (see
+/// [`Conin::set_escape_timeout`](crate::console::Conin::set_escape_timeout)).
 pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
     source: &mut R,
     timeout: Option<Duration>,
     leftover: &mut Option<u8>,
+    esc_timeout: Option<Duration>,
 ) -> Option<io::Result<(Event, Vec<u8>)>> {
     const ESC: u8 = b'\x1B';
     let esc_key = || Ok((Event::Key(Key::new(KeyCode::Esc)), vec![ESC]));
@@ -95,7 +109,7 @@ pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
         // We have a leftover byte, use it.
         if ch == ESC {
             // Need the next byte to tell an Esc from an escape sequence.
-            match (SequenceBytes { source }).next() {
+            match sequence_bytes(source).next() {
                 Some(Ok(next)) => (ch, Some(next)),
                 // Nothing (more) is ready, this was the Esc key.
                 _ => return Some(esc_key()),
@@ -111,7 +125,16 @@ pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
         let mut buf = [0u8; 2];
         match source.read_timeout(&mut buf, timeout) {
             Ok(0) => return None,
-            Ok(1) if buf[0] == ESC => return Some(esc_key()),
+            Ok(1) if buf[0] == ESC => {
+                let next = esc_timeout
+                    .and_then(|timeout| SequenceBytes { source, timeout }.next())
+                    .and_then(Result::ok);
+                match next {
+                    Some(next) => (ESC, Some(next)),
+                    // Nothing came after it (or not waiting), the Esc key.
+                    None => return Some(esc_key()),
+                }
+            }
             Ok(1) => (buf[0], None),
             Ok(2) => (buf[0], Some(buf[1])),
             Ok(_) => unreachable!(),
@@ -130,7 +153,7 @@ pub(crate) fn event_and_raw<R: ConsoleRead + ?Sized>(
 
     let option_iter = &mut second.into_iter();
     let (event, raw, pushback) = {
-        let mut iter = option_iter.map(Ok).chain(SequenceBytes { source });
+        let mut iter = option_iter.map(Ok).chain(sequence_bytes(source));
         parse_event(first, &mut iter)
     };
     // If the option_iter wasn't consumed, keep the byte for later.  A pushed
@@ -897,5 +920,90 @@ mod test {
         );
         // One explicit flush and one on drop.
         assert_eq!(con.state.borrow().flushes, 2);
+    }
+
+    /// The events of input when it arrives in chunks (each its own read).
+    fn chunked(esc_timeout: Option<Duration>, chunks: &[&[u8]]) -> (Vec<Event>, MockConsole) {
+        let con = MockConsole::with_input(chunks.iter().map(|c| Input::Data(c.to_vec())));
+        con.state.borrow_mut().esc_timeout = esc_timeout;
+        let events = con.clone().events().map(Result::unwrap).collect();
+        (events, con)
+    }
+
+    const ESC_TIMEOUT: Option<Duration> = Some(Duration::from_millis(30));
+
+    fn esc() -> Event {
+        Event::Key(Key::new(KeyCode::Esc))
+    }
+
+    fn ch(c: char) -> Event {
+        Event::Key(Key::new(KeyCode::Char(c)))
+    }
+
+    #[test]
+    fn test_split_after_esc_default() {
+        // Without a timeout a lone Esc is reported at once, nothing else is
+        // read for it.
+        let (events, con) = chunked(None, &[b"\x1B", b"[A"]);
+        assert_eq!(events, [esc(), ch('['), ch('A')]);
+        let timeouts = con.state.borrow().timeouts.clone();
+        assert_eq!(timeouts[..2], [None, None]);
+        assert!(!timeouts.contains(&ESC_TIMEOUT));
+    }
+
+    #[test]
+    fn test_split_after_esc_with_timeout() {
+        let up = Event::Key(Key::new(KeyCode::Up));
+        let drag = Event::Mouse(MouseEvent::Hold(12, 5));
+        let (events, con) = chunked(ESC_TIMEOUT, &[b"\x1B", b"[A", b"x"]);
+        assert_eq!(events, [up.clone(), ch('x')]);
+        // The first byte waits as asked, the one after Esc for the timeout.
+        assert_eq!(con.state.borrow().timeouts[..2], [None, ESC_TIMEOUT]);
+
+        // Split at every place, the raw bytes are all there.
+        let seq = b"\x1B[<32;12;5M";
+        for at in 1..seq.len() {
+            let (events, _) = chunked(ESC_TIMEOUT, &[&seq[..at], &seq[at..], b"y"]);
+            assert_eq!(events, [drag.clone(), ch('y')], "split at {at}");
+        }
+        let mut con = MockConsole::with_input(seq.chunks(1).map(|b| Input::Data(b.to_vec())));
+        con.state.borrow_mut().esc_timeout = ESC_TIMEOUT;
+        let (event, raw) = con.get_event_and_raw(None).unwrap().unwrap();
+        assert_eq!((event, raw.as_slice()), (drag.clone(), seq.as_slice()));
+    }
+
+    #[test]
+    fn test_esc_key_with_timeout() {
+        // Nothing follows: the Esc key, the next key is its own.
+        let run = |input: Vec<Input>| {
+            let con = MockConsole::with_input(input);
+            con.state.borrow_mut().esc_timeout = ESC_TIMEOUT;
+            con.events().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        let data = |b: &[u8]| Input::Data(b.to_vec());
+        assert_eq!(run(vec![data(b"\x1B")]), [esc()]);
+        assert_eq!(
+            run(vec![data(b"\x1B"), Input::WouldBlock, data(b"a")]),
+            [esc(), ch('a')]
+        );
+        // A signal does not end the wait.
+        assert_eq!(
+            run(vec![data(b"\x1B"), Input::Interrupted, data(b"[A")]),
+            [Event::Key(Key::new(KeyCode::Up))]
+        );
+        // Esc then an escape sequence, and several Escs.
+        assert_eq!(
+            run(vec![data(b"\x1B"), data(b"\x1B[A")]),
+            [esc(), Event::Key(Key::new(KeyCode::Up))]
+        );
+        assert_eq!(
+            run(vec![data(b"\x1B"), data(b"\x1B"), data(b"\x1B")]),
+            [esc(), esc(), esc()]
+        );
+        // A key within the time is Alt + the key.
+        assert_eq!(
+            run(vec![data(b"\x1B"), data(b"a")]),
+            [Event::Key(Key::new_mod(KeyCode::Char('a'), KeyMod::Alt))]
+        );
     }
 }

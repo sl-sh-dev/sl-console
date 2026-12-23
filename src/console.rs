@@ -29,6 +29,7 @@ fn make_tty_in() -> io::Result<ReentrantMutex<RefCell<ConsoleIn>>> {
     Ok(ReentrantMutex::new(RefCell::new(ConsoleIn {
         syscon,
         leftover: None,
+        esc_timeout: None,
     })))
 }
 
@@ -205,6 +206,25 @@ impl Conin {
     }
 }
 
+impl Conin {
+    /// Set how long to wait for more input after an Esc that arrives on its
+    /// own, before it is reported as the Esc key.  None (the default) does not
+    /// wait.
+    ///
+    /// The start of an escape sequence (a mouse event for instance) can be
+    /// split from the rest of it, on a slow connection or if there is a lot of
+    /// input.  Without a timeout it is then read as an Esc key and the rest as
+    /// typed characters.  With one (50ms is reasonable) it is read as the
+    /// sequence, but the Esc key is reported that much later and a key typed
+    /// within the time after Esc is reported as Alt + the key.
+    ///
+    /// This is for all users of the console in the program, the time is added
+    /// to the timeout passed when reading an event.
+    pub fn set_escape_timeout(&self, timeout: Option<Duration>) {
+        self.lock().inner.borrow_mut().esc_timeout = timeout;
+    }
+}
+
 impl ConsoleRead for Conin {
     fn get_event_and_raw(
         &mut self,
@@ -287,6 +307,8 @@ pub struct ConsoleIn {
     syscon: SysConsoleIn,
     /// A byte read (but not used) while parsing the last event.
     leftover: Option<u8>,
+    /// See [`Conin::set_escape_timeout`].
+    esc_timeout: Option<Duration>,
 }
 
 /// A locked console input device.
@@ -315,7 +337,7 @@ impl ConsoleRead for ConsoleIn {
         timeout: Option<Duration>,
     ) -> Option<io::Result<(Event, Vec<u8>)>> {
         let mut leftover = self.leftover.take();
-        let res = event_and_raw(self, timeout, &mut leftover);
+        let res = event_and_raw(self, timeout, &mut leftover, self.esc_timeout);
         self.leftover = leftover;
         res
     }
@@ -623,6 +645,19 @@ mod test {
         lock.inner.borrow_mut().leftover = Some(b'x');
         assert_eq!(lock.read_timeout(&mut [], None).unwrap(), 0);
         assert_eq!(lock.inner.borrow_mut().leftover.take(), Some(b'x'));
+    }
+
+    #[test]
+    fn test_escape_timeout() {
+        let conin = conin();
+        // Keep the lock, other tests read events.
+        let lock = conin.lock();
+        assert_eq!(lock.inner.borrow().esc_timeout, None);
+        let timeout = Some(Duration::from_millis(50));
+        conin.set_escape_timeout(timeout);
+        assert_eq!(lock.inner.borrow().esc_timeout, timeout);
+        conin.set_escape_timeout(None);
+        assert_eq!(lock.inner.borrow().esc_timeout, None);
     }
 
     #[test]
