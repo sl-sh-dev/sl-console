@@ -13,7 +13,8 @@ In use downstream: **keep the public API stable** unless it is buggy.
   `ConsoleIn.leftover` is a byte read but unused by the last event; reads/polls honor it.
   `set_raw_mode` needs conout locked and `try_lock`s conin (WouldBlock if it can't).
 - `src/input.rs` `event_and_raw()` (reads first 1-2 bytes with the caller's timeout,
-  then the rest of a sequence via `SequenceBytes` with `SEQUENCE_TIMEOUT` = 50ms),
+  then the rest of a sequence via `SequenceBytes` with `SEQUENCE_TIMEOUT` = 50ms,
+  or `CSI_TIMEOUT` = 500ms after `ESC [` if an escape timeout is set),
   `ConsoleReadExt` (get_event/get_event_timeout/get_key + iterators), `MouseTerminal`.
 - `src/event.rs` `Event`/`Key`/`KeyCode`/`KeyMod`/`MouseEvent` and the byte parser
   `parse_event()`. Parser never errors on bad input: it returns `Event::Unsupported(raw

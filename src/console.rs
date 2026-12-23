@@ -218,6 +218,10 @@ impl Conin {
     /// sequence, but the Esc key is reported that much later and a key typed
     /// within the time after Esc is reported as Alt + the key.
     ///
+    /// With a timeout each byte after `ESC [` can also take 500ms, not only
+    /// 50ms.  Alt-[ is reported that much later, on terminals that send it as
+    /// these two bytes.
+    ///
     /// This is for all users of the console in the program, the time is added
     /// to the timeout passed when reading an event.
     pub fn set_escape_timeout(&self, timeout: Option<Duration>) {

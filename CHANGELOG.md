@@ -139,7 +139,8 @@ was buggy (noted below).
 - `Conin::set_escape_timeout()` waits a little after an Esc that arrives on its
   own, so that an escape sequence split right after its Esc is not read as an
   Esc key and typed characters.  Off by default (nothing changes), for programs
-  that get a lot of input, with mouse support for instance.
+  that get a lot of input, with mouse support for instance.  With it the bytes
+  after `ESC [` can also take 500ms each, not only 50ms.
 
 ### Other
 
