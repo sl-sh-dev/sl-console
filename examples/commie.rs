@@ -2,7 +2,7 @@ use sl_console::{clear, color, cursor};
 
 use std::{thread, time};
 
-const COMMUNISM: &'static str = r#"
+const COMMUNISM: &str = r#"
               !#########       #                 
             !########!          ##!              
          !########!               ###            

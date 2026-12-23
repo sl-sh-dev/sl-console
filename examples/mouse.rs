@@ -21,10 +21,11 @@ fn main() {
     for c in conin().lock().events() {
         let evt = c.unwrap();
         match evt {
-            Event::Key(key) => match key.code {
-                KeyCode::Char('q') => break,
-                _ => {}
-            },
+            Event::Key(key) => {
+                if let KeyCode::Char('q') = key.code {
+                    break;
+                }
+            }
             Event::Mouse(me) => match me {
                 MouseEvent::Press(_, a, b) | MouseEvent::Release(a, b) | MouseEvent::Hold(a, b) => {
                     write!(console, "{}", cursor::Goto(a, b)).unwrap();

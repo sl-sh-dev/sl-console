@@ -20,6 +20,8 @@ fn main() {
     .unwrap();
     conout.flush().unwrap();
 
+    // Reading byte by byte is the point here (a BufReader would wait for more).
+    #[allow(clippy::unbuffered_bytes)]
     let mut bytes = conin.bytes();
     loop {
         let b = bytes.next().unwrap().unwrap();

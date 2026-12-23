@@ -1,31 +1,23 @@
-use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io;
-use std::iter::once;
 use std::mem::zeroed;
-use std::os::windows::ffi::OsStrExt;
-use std::ptr::null_mut;
+use std::os::windows::io::AsRawHandle;
 
-use winapi::um::fileapi::CreateFile2;
-use winapi::um::wincon::GetConsoleScreenBufferInfo;
+use windows_sys::Win32::System::Console::GetConsoleScreenBufferInfo;
 
-use crate::sys::attr::{handle_result, result};
+use crate::sys::attr::result;
 
-/// Get the size of the terminal.
+/// Get the size of the terminal as (columns, rows).
 pub fn terminal_size() -> io::Result<(u16, u16)> {
-    let console_in_name: Vec<u16> = OsStr::new("CONOUT$").encode_wide().chain(once(0)).collect();
-    let handle = handle_result(unsafe {
-        CreateFile2(
-            console_in_name.as_ptr(),
-            winapi::um::winnt::GENERIC_READ | winapi::um::winnt::GENERIC_WRITE,
-            winapi::um::winnt::FILE_SHARE_READ,
-            winapi::um::fileapi::OPEN_EXISTING,
-            null_mut(),
-        )
-    })?;
+    // Open (and automatically close) the console so this works even if
+    // stdout is redirected.
+    let conout = OpenOptions::new().read(true).write(true).open("CONOUT$")?;
+    // SAFETY: CONSOLE_SCREEN_BUFFER_INFO is a plain C struct (zeroed is
+    // valid) and the handle is open for the duration of the call.
     let mut csbi = unsafe { zeroed() };
-    result(unsafe { GetConsoleScreenBufferInfo(handle, &mut csbi) })?;
+    result(unsafe { GetConsoleScreenBufferInfo(conout.as_raw_handle(), &mut csbi) })?;
     let width = csbi.srWindow.Right - csbi.srWindow.Left;
     let height = csbi.srWindow.Bottom - csbi.srWindow.Top;
-    // windows starts counting at 0, unix at 1, add one to replicated unix behaviour.
+    // windows starts counting at 0, unix at 1, add one to replicate unix behaviour.
     Ok(((width + 1) as u16, (height + 1) as u16))
 }
